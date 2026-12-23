@@ -1,0 +1,6 @@
+{
+  "name": "VisionTrack AI",
+  "description": "Real-time on-device camera tracking for hands, face mesh, eyes, lips, and full-body pose powered by MediaPipe Holistic Landmarker.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}

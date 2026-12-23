@@ -1,0 +1,112 @@
+import { Activity, Hand, PersonStanding, ScanFace } from 'lucide-react';
+import type { EnginePhase, TrackingStatus } from '../types/tracking';
+
+interface StatusStripProps {
+  status: TrackingStatus;
+  phase: EnginePhase;
+}
+
+export function StatusStrip({ status, phase }: StatusStripProps) {
+  const isRunning = phase === 'running';
+  const handsActive = isRunning && status.handsCount > 0;
+  const faceActive = isRunning && status.faceDetected;
+  const bodyActive = isRunning && status.bodyDetected;
+
+  return (
+    <div
+      className="flex flex-wrap items-center justify-center sm:justify-between gap-1.5 sm:gap-2"
+      aria-label="Live tracking status"
+    >
+      {/* FPS Readout */}
+      <div
+        data-testid="status-fps"
+        className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[11px] sm:text-xs font-medium text-slate-300 whitespace-nowrap"
+      >
+        <Activity
+          className={`w-3.5 h-3.5 ${
+            isRunning ? 'text-cyan-300' : 'text-slate-500'
+          }`}
+          aria-hidden="true"
+        />
+        <span className="font-mono tabular-nums text-white font-semibold">
+          {isRunning && status.fps > 0 ? status.fps : '--'}
+        </span>
+        <span className="text-slate-400">FPS</span>
+        {isRunning && status.delegate && (
+          <>
+            <span className="text-slate-600" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-slate-400 font-mono text-[11px]">
+              {status.delegate}
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Detection Status Chips (light up when detected) */}
+      <div className="flex items-center gap-1.5 sm:gap-2">
+        <div
+          data-testid="status-hands"
+          data-active={handsActive}
+          className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl border text-[11px] sm:text-xs font-medium transition-all duration-200 whitespace-nowrap ${
+            handsActive
+              ? 'bg-emerald-400/14 border-emerald-300/45 text-emerald-100 shadow-[0_0_20px_rgba(52,211,153,0.22)]'
+              : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+          }`}
+        >
+          <Hand
+            className={`w-3.5 h-3.5 ${
+              handsActive ? 'text-emerald-300' : 'text-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span>Hands</span>
+          <span
+            className={`font-mono tabular-nums font-semibold ${
+              handsActive ? 'text-emerald-200' : 'text-slate-500'
+            }`}
+          >
+            {isRunning ? status.handsCount : 0}/2
+          </span>
+        </div>
+
+        <div
+          data-testid="status-face"
+          data-active={faceActive}
+          className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl border text-[11px] sm:text-xs font-medium transition-all duration-200 whitespace-nowrap ${
+            faceActive
+              ? 'bg-cyan-400/14 border-cyan-300/45 text-cyan-100 shadow-[0_0_20px_rgba(34,211,238,0.22)]'
+              : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+          }`}
+        >
+          <ScanFace
+            className={`w-3.5 h-3.5 ${
+              faceActive ? 'text-cyan-300' : 'text-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span>Face</span>
+        </div>
+
+        <div
+          data-testid="status-body"
+          data-active={bodyActive}
+          className={`inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl border text-[11px] sm:text-xs font-medium transition-all duration-200 whitespace-nowrap ${
+            bodyActive
+              ? 'bg-violet-400/16 border-violet-300/45 text-violet-100 shadow-[0_0_20px_rgba(167,139,250,0.22)]'
+              : 'bg-white/[0.03] border-white/[0.08] text-slate-400'
+          }`}
+        >
+          <PersonStanding
+            className={`w-3.5 h-3.5 ${
+              bodyActive ? 'text-violet-300' : 'text-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span>Body</span>
+        </div>
+      </div>
+    </div>
+  );
+}
