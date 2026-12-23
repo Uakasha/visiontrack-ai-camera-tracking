@@ -1,8 +1,10 @@
 import type { HolisticFrameResult, NormalizedLandmark } from '../types/tracking';
 
 /**
- * Low-pass / One Euro Filter for crisp, low-latency landmark stabilization.
- * Adapts cutoff frequency based on velocity: smooth when still, snappy when moving.
+ * Low-pass / One Euro Filter with capped velocity-based lead prediction.
+ * - Stationary points: smooth & jitter-free (prediction decays smoothly to 0).
+ * - Fast motion: snaps ahead by measured inference latency (capped ~1 frame)
+ *   so the robotic mesh stays glued to real anatomy without overshoot.
  */
 function smoothingFactor(teSec: number, cutoffHz: number): number {
   const r = 2 * Math.PI * cutoffHz * teSec;
@@ -13,6 +15,16 @@ export interface OneEuroParams {
   minCutoff: number;
   beta: number;
   dCutoff?: number;
+  /** Maximum look-ahead prediction time in seconds (capped ~1 frame) */
+  maxLeadSec?: number;
+  /** Maximum predicted displacement in normalized [0..1] units */
+  maxLeadDist?: number;
+  /** Speed (units/sec) below which prediction smoothly fades to zero */
+  deadzoneSpeed?: number;
+  /** Optional per-index boost (e.g. faster cutoff for fingertips) */
+  tipIndices?: ReadonlySet<number>;
+  tipMinCutoff?: number;
+  tipBeta?: number;
 }
 
 class PointFilter2D3D {
@@ -32,12 +44,16 @@ class PointFilter2D3D {
   filter(
     lm: NormalizedLandmark,
     dtSec: number,
+    leadSec: number,
     minCutoff: number,
     beta: number,
     dCutoff: number,
+    maxLeadDist: number,
+    deadzoneSpeed: number,
     out: NormalizedLandmark
   ): void {
-    if (!this.initialized || dtSec <= 0 || dtSec > 0.5) {
+    // Snap immediately on first frame after spawn or gap (instant re-acquisition)
+    if (!this.initialized || dtSec <= 0 || dtSec > 0.35) {
       this.prevX = lm.x;
       this.prevY = lm.y;
       this.prevZ = lm.z ?? 0;
@@ -62,18 +78,33 @@ class PointFilter2D3D {
     const cutoff = minCutoff + beta * speed;
     const a = smoothingFactor(dtSec, cutoff);
 
-    const x = this.prevX + a * (lm.x - this.prevX);
-    const y = this.prevY + a * (lm.y - this.prevY);
-    const z =
+    const smoothX = this.prevX + a * (lm.x - this.prevX);
+    const smoothY = this.prevY + a * (lm.y - this.prevY);
+    const smoothZ =
       lm.z !== undefined ? this.prevZ + a * (lm.z - this.prevZ) : undefined;
 
-    this.prevX = x;
-    this.prevY = y;
-    this.prevZ = z ?? 0;
+    this.prevX = smoothX;
+    this.prevY = smoothY;
+    this.prevZ = smoothZ ?? 0;
 
-    out.x = x;
-    out.y = y;
-    out.z = z;
+    // Velocity-based lead compensation with smooth deadzone & clamp (zero overshoot)
+    let predX = 0;
+    let predY = 0;
+    if (leadSec > 0 && speed > deadzoneSpeed) {
+      const ramp = Math.min(1, (speed - deadzoneSpeed) / (deadzoneSpeed * 2.5 + 0.001));
+      predX = this.dx * leadSec * ramp;
+      predY = this.dy * leadSec * ramp;
+      const dist = Math.hypot(predX, predY);
+      if (dist > maxLeadDist && maxLeadDist > 0) {
+        const s = maxLeadDist / dist;
+        predX *= s;
+        predY *= s;
+      }
+    }
+
+    out.x = smoothX + predX;
+    out.y = smoothY + predY;
+    out.z = smoothZ;
     out.visibility = lm.visibility;
     out.presence = lm.presence;
   }
@@ -81,7 +112,7 @@ class PointFilter2D3D {
 
 /**
  * Reusable zero-allocation landmark group smoother powered by per-point
- * One Euro filters. Reuses internal output array every frame.
+ * One Euro filters + optional capped latency prediction.
  */
 export class LandmarkGroupSmoother {
   private filters: PointFilter2D3D[] = [];
@@ -90,11 +121,23 @@ export class LandmarkGroupSmoother {
   private readonly minCutoff: number;
   private readonly beta: number;
   private readonly dCutoff: number;
+  private readonly maxLeadSec: number;
+  private readonly maxLeadDist: number;
+  private readonly deadzoneSpeed: number;
+  private readonly tipIndices: ReadonlySet<number> | null;
+  private readonly tipMinCutoff: number;
+  private readonly tipBeta: number;
 
   constructor(params: OneEuroParams) {
     this.minCutoff = params.minCutoff;
     this.beta = params.beta;
-    this.dCutoff = params.dCutoff ?? 1.0;
+    this.dCutoff = params.dCutoff ?? 1.1;
+    this.maxLeadSec = params.maxLeadSec ?? 0;
+    this.maxLeadDist = params.maxLeadDist ?? 0;
+    this.deadzoneSpeed = params.deadzoneSpeed ?? 0.14;
+    this.tipIndices = params.tipIndices ?? null;
+    this.tipMinCutoff = params.tipMinCutoff ?? params.minCutoff;
+    this.tipBeta = params.tipBeta ?? params.beta;
   }
 
   reset(): void {
@@ -104,7 +147,11 @@ export class LandmarkGroupSmoother {
     }
   }
 
-  smooth(landmarks: NormalizedLandmark[], timestampMs: number): NormalizedLandmark[] {
+  smooth(
+    landmarks: NormalizedLandmark[],
+    timestampMs: number,
+    measuredLatencyMs = 0
+  ): NormalizedLandmark[] {
     const len = landmarks.length;
     if (len === 0) {
       this.reset();
@@ -122,6 +169,11 @@ export class LandmarkGroupSmoother {
       this.lastTimestampMs > 0 ? (timestampMs - this.lastTimestampMs) / 1000 : 0;
     this.lastTimestampMs = timestampMs;
 
+    const leadSec =
+      this.maxLeadSec > 0 && measuredLatencyMs > 0
+        ? Math.min(this.maxLeadSec, measuredLatencyMs / 1000)
+        : 0;
+
     if (this.out.length !== len) {
       this.out.length = len;
       for (let i = 0; i < len; i++) {
@@ -132,12 +184,16 @@ export class LandmarkGroupSmoother {
     for (let i = 0; i < len; i++) {
       const lm = landmarks[i];
       if (!lm) continue;
+      const isTip = this.tipIndices !== null && this.tipIndices.has(i);
       this.filters[i].filter(
         lm,
         dtSec,
-        this.minCutoff,
-        this.beta,
+        leadSec,
+        isTip ? this.tipMinCutoff : this.minCutoff,
+        isTip ? this.tipBeta : this.beta,
         this.dCutoff,
+        this.maxLeadDist,
+        this.deadzoneSpeed,
         this.out[i]
       );
     }
@@ -146,29 +202,53 @@ export class LandmarkGroupSmoother {
   }
 }
 
-/**
- * Per-group tuned smoother + momentary dropout hold buffer (default 200ms).
- * Hands/fingertips stay ultra-responsive while face mesh and body stabilize smoothly.
- * Eyes & lips receive slightly lighter cutoff than outer face mesh.
- */
-const DEFAULT_HOLD_MS = 200;
+const HAND_TIPS = new Set<number>([4, 8, 12, 16, 20]);
+const DEFAULT_HOLD_MS = 180;
 
+/**
+ * Per-group tuned stabilizer + separate left/right hand slot persistence.
+ * - Never swaps left/right hand slots across dropouts.
+ * - Snaps immediately upon re-acquisition.
+ * - Applies capped latency prediction so fast gestures stay locked on.
+ */
 export class HolisticTemporalStabilizer {
   private readonly leftHandSmoother = new LandmarkGroupSmoother({
-    minCutoff: 2.3,
-    beta: 0.08,
+    minCutoff: 2.8,
+    beta: 0.14,
+    dCutoff: 1.3,
+    tipIndices: HAND_TIPS,
+    tipMinCutoff: 3.5,
+    tipBeta: 0.18,
+    maxLeadSec: 0.032,
+    maxLeadDist: 0.042,
+    deadzoneSpeed: 0.18,
   });
   private readonly rightHandSmoother = new LandmarkGroupSmoother({
-    minCutoff: 2.3,
-    beta: 0.08,
+    minCutoff: 2.8,
+    beta: 0.14,
+    dCutoff: 1.3,
+    tipIndices: HAND_TIPS,
+    tipMinCutoff: 3.5,
+    tipBeta: 0.18,
+    maxLeadSec: 0.032,
+    maxLeadDist: 0.042,
+    deadzoneSpeed: 0.18,
   });
   private readonly faceSmoother = new LandmarkGroupSmoother({
-    minCutoff: 1.25,
-    beta: 0.03,
+    minCutoff: 1.35,
+    beta: 0.035,
+    dCutoff: 1.0,
+    maxLeadSec: 0.022,
+    maxLeadDist: 0.022,
+    deadzoneSpeed: 0.12,
   });
   private readonly poseSmoother = new LandmarkGroupSmoother({
-    minCutoff: 1.0,
-    beta: 0.02,
+    minCutoff: 1.1,
+    beta: 0.025,
+    dCutoff: 1.0,
+    maxLeadSec: 0.024,
+    maxLeadDist: 0.026,
+    deadzoneSpeed: 0.12,
   });
 
   private lastSeen = {
@@ -206,16 +286,17 @@ export class HolisticTemporalStabilizer {
     this.held.poseLandmarks = [];
   }
 
-  /**
-   * Returns a stabilized result with brief dropout holding per group so
-   * fleeting 1-3 frame misses do not cause flicker.
-   */
-  update(raw: HolisticFrameResult, nowMs: number): HolisticFrameResult {
-    // Left hand
+  update(
+    raw: HolisticFrameResult,
+    nowMs: number,
+    measuredLatencyMs = 0
+  ): HolisticFrameResult {
+    // Left hand (strictly isolated slot)
     if (raw.leftHandLandmarks.length >= 21) {
       this.held.leftHandLandmarks = this.leftHandSmoother.smooth(
         raw.leftHandLandmarks,
-        nowMs
+        nowMs,
+        measuredLatencyMs
       );
       this.lastSeen.leftHand = nowMs;
     } else if (
@@ -227,11 +308,12 @@ export class HolisticTemporalStabilizer {
       this.lastSeen.leftHand = -1;
     }
 
-    // Right hand
+    // Right hand (strictly isolated slot)
     if (raw.rightHandLandmarks.length >= 21) {
       this.held.rightHandLandmarks = this.rightHandSmoother.smooth(
         raw.rightHandLandmarks,
-        nowMs
+        nowMs,
+        measuredLatencyMs
       );
       this.lastSeen.rightHand = nowMs;
     } else if (
@@ -243,11 +325,12 @@ export class HolisticTemporalStabilizer {
       this.lastSeen.rightHand = -1;
     }
 
-    // Face (includes 468 mesh + eyes/irises/lips)
+    // Face (468 mesh + iris + eyes + lips + nose + jawline)
     if (raw.faceLandmarks.length >= 400) {
       this.held.faceLandmarks = this.faceSmoother.smooth(
         raw.faceLandmarks,
-        nowMs
+        nowMs,
+        measuredLatencyMs
       );
       this.lastSeen.face = nowMs;
     } else if (
@@ -263,7 +346,8 @@ export class HolisticTemporalStabilizer {
     if (raw.poseLandmarks.length >= 25) {
       this.held.poseLandmarks = this.poseSmoother.smooth(
         raw.poseLandmarks,
-        nowMs
+        nowMs,
+        measuredLatencyMs
       );
       this.lastSeen.pose = nowMs;
     } else if (
@@ -284,6 +368,7 @@ export type QualityTier = 'high' | 'balanced' | 'performance';
 export interface AdaptiveRenderSettings {
   tier: QualityTier;
   faceDotStride: number;
+  tessellationStride: number;
   glowIntensity: number;
   bodyFrameStride: number;
   emaInferenceMs: number;
@@ -291,8 +376,9 @@ export interface AdaptiveRenderSettings {
 
 /**
  * EMA-based adaptive quality controller with hysteresis.
- * Never skips hands/fingers, eyes, or lips — only adjusts face-mesh dot density,
- * halo intensity, and body pose update cadence on slow devices.
+ * Never skips hands/fingers, eyes, lips, nose, jawline, or landmark nodes —
+ * only adjusts decorative face tessellation line density, glow intensity,
+ * and alternate-frame body smoothing cadence under heavy load.
  */
 export class AdaptiveQualityController {
   private emaMs = 20;
@@ -306,7 +392,8 @@ export class AdaptiveQualityController {
 
   reset(initialTier: QualityTier = 'high'): void {
     this.tier = initialTier;
-    this.emaMs = initialTier === 'performance' ? 50 : initialTier === 'balanced' ? 32 : 20;
+    this.emaMs =
+      initialTier === 'performance' ? 50 : initialTier === 'balanced' ? 32 : 20;
     this.cooldownFrames = 0;
   }
 
@@ -319,7 +406,6 @@ export class AdaptiveQualityController {
       return this.tier;
     }
 
-    // Step down promptly when inference slows; step back up conservatively with headroom
     if (this.tier === 'high' && this.emaMs > 36) {
       this.tier = 'balanced';
       this.cooldownFrames = 14;
@@ -343,7 +429,8 @@ export class AdaptiveQualityController {
     if (this.tier === 'performance') {
       return {
         tier: 'performance',
-        faceDotStride: 3,
+        faceDotStride: 1, // Keep all landmarks rendered
+        tessellationStride: 3, // Thin decorative mesh triangles only
         glowIntensity: 0.45,
         bodyFrameStride: 2,
         emaInferenceMs: Math.round(this.emaMs),
@@ -352,7 +439,8 @@ export class AdaptiveQualityController {
     if (this.tier === 'balanced') {
       return {
         tier: 'balanced',
-        faceDotStride: 2,
+        faceDotStride: 1,
+        tessellationStride: 2,
         glowIntensity: 0.72,
         bodyFrameStride: 1,
         emaInferenceMs: Math.round(this.emaMs),
@@ -361,6 +449,7 @@ export class AdaptiveQualityController {
     return {
       tier: 'high',
       faceDotStride: 1,
+      tessellationStride: 1,
       glowIntensity: 1,
       bodyFrameStride: 1,
       emaInferenceMs: Math.round(this.emaMs),

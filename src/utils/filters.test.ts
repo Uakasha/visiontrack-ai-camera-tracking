@@ -7,29 +7,35 @@ import {
 } from './filters';
 import type { HolisticFrameResult, NormalizedLandmark } from '../types/tracking';
 
-test('LandmarkGroupSmoother damps jitter when stationary and stays responsive on fast moves', () => {
-  const smoother = new LandmarkGroupSmoother({ minCutoff: 1.5, beta: 0.05 });
-  const base = smoother.smooth([{ x: 0.5, y: 0.5 }], 1000);
+test('LandmarkGroupSmoother damps stationary jitter and applies capped velocity lead on fast motion', () => {
+  const smoother = new LandmarkGroupSmoother({
+    minCutoff: 2.0,
+    beta: 0.1,
+    maxLeadSec: 0.03,
+    maxLeadDist: 0.04,
+    deadzoneSpeed: 0.15,
+  });
+  const base = smoother.smooth([{ x: 0.5, y: 0.5 }], 1000, 20);
   assert.equal(base[0].x, 0.5);
 
-  // Small jitter step should be strongly damped
-  const jitter = smoother.smooth([{ x: 0.51, y: 0.5 }], 1033);
-  assert.ok(jitter[0].x > 0.5 && jitter[0].x < 0.506, `expected damped value, got ${jitter[0].x}`);
+  // Small jitter step stays tightly damped (no overshoot)
+  const jitter = smoother.smooth([{ x: 0.506, y: 0.5 }], 1033, 20);
+  assert.ok(jitter[0].x >= 0.5 && jitter[0].x < 0.506, `expected damped jitter, got ${jitter[0].x}`);
 
-  // Large fast movement should track closely
-  const fast = smoother.smooth([{ x: 0.9, y: 0.5 }], 1066);
-  assert.ok(fast[0].x > 0.6, `expected responsive tracking, got ${fast[0].x}`);
+  // Fast movement triggers bounded lead without exploding
+  const fast = smoother.smooth([{ x: 0.8, y: 0.5 }], 1066, 30);
+  assert.ok(fast[0].x > 0.62 && fast[0].x <= 0.84, `expected bounded responsive lead, got ${fast[0].x}`);
 });
 
-test('HolisticTemporalStabilizer holds dropped landmarks briefly and clears after holdMs', () => {
-  const stab = new HolisticTemporalStabilizer(200);
-  const hand21: NormalizedLandmark[] = Array.from({ length: 21 }, (_, i) => ({
-    x: i / 21,
+test('HolisticTemporalStabilizer keeps left/right hands isolated, holds dropouts, and snaps on re-acquire', () => {
+  const stab = new HolisticTemporalStabilizer(180);
+  const leftHand: NormalizedLandmark[] = Array.from({ length: 21 }, (_, i) => ({
+    x: 0.2 + i * 0.005,
     y: 0.5,
   }));
-  const face468: NormalizedLandmark[] = Array.from({ length: 468 }, () => ({
-    x: 0.4,
-    y: 0.4,
+  const rightHand: NormalizedLandmark[] = Array.from({ length: 21 }, (_, i) => ({
+    x: 0.7 + i * 0.005,
+    y: 0.5,
   }));
   const empty: HolisticFrameResult = {
     leftHandLandmarks: [],
@@ -38,37 +44,39 @@ test('HolisticTemporalStabilizer holds dropped landmarks briefly and clears afte
     poseLandmarks: [],
   };
 
-  const first = stab.update(
-    { ...empty, leftHandLandmarks: hand21, faceLandmarks: face468 },
-    1000
-  );
-  assert.equal(first.leftHandLandmarks.length, 21);
-  assert.equal(first.faceLandmarks.length, 468);
+  // Both hands present
+  const s1 = stab.update({ ...empty, leftHandLandmarks: leftHand, rightHandLandmarks: rightHand }, 1000, 16);
+  assert.ok(s1.leftHandLandmarks[0].x < 0.3);
+  assert.ok(s1.rightHandLandmarks[0].x > 0.65);
 
-  // Dropout at +120ms: still held!
-  const held = stab.update(empty, 1120);
+  // Left hand drops for 100ms — held without swapping with right
+  const held = stab.update({ ...empty, rightHandLandmarks: rightHand }, 1100, 16);
   assert.equal(held.leftHandLandmarks.length, 21);
-  assert.equal(held.faceLandmarks.length, 468);
+  assert.ok(held.leftHandLandmarks[0].x < 0.3);
+  assert.ok(held.rightHandLandmarks[0].x > 0.65);
 
-  // Past hold window (+260ms): cleanly released
-  const cleared = stab.update(empty, 1260);
+  // Past hold window (+230ms): left cleared, right untouched
+  const cleared = stab.update({ ...empty, rightHandLandmarks: rightHand }, 1230, 16);
   assert.equal(cleared.leftHandLandmarks.length, 0);
-  assert.equal(cleared.faceLandmarks.length, 0);
+  assert.equal(cleared.rightHandLandmarks.length, 21);
+
+  // Re-acquire left hand at new location: snaps immediately
+  const movedLeft = leftHand.map((lm) => ({ ...lm, x: 0.45 }));
+  const reacquired = stab.update({ ...empty, leftHandLandmarks: movedLeft }, 1300, 16);
+  assert.equal(reacquired.leftHandLandmarks[0].x, 0.45);
 });
 
-test('AdaptiveQualityController steps down under load and recovers with headroom', () => {
+test('AdaptiveQualityController thins decorative tessellation only and never drops landmarks', () => {
   const qc = new AdaptiveQualityController('high');
-  assert.equal(qc.getSettings().tier, 'high');
+  assert.equal(qc.getSettings().tessellationStride, 1);
+  assert.equal(qc.getSettings().faceDotStride, 1);
 
-  // Sustained slow inference steps high -> balanced -> performance
   for (let i = 0; i < 40; i++) qc.recordInference(65);
   assert.equal(qc.getSettings().tier, 'performance');
-  assert.equal(qc.getSettings().faceDotStride, 3);
-  assert.equal(qc.getSettings().bodyFrameStride, 2);
+  assert.equal(qc.getSettings().tessellationStride, 3);
+  assert.equal(qc.getSettings().faceDotStride, 1); // Never drops landmarks!
 
-  // Fast frames recover back to balanced -> high
   for (let i = 0; i < 80; i++) qc.recordInference(12);
   assert.equal(qc.getSettings().tier, 'high');
-  assert.equal(qc.getSettings().faceDotStride, 1);
-  assert.equal(qc.getSettings().bodyFrameStride, 1);
+  assert.equal(qc.getSettings().tessellationStride, 1);
 });

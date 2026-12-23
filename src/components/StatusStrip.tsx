@@ -13,7 +13,9 @@ export function StatusStrip({ status, phase, preload }: StatusStripProps) {
   const handsActive = isRunning && status.handsCount > 0;
   const faceActive = isRunning && status.faceDetected;
   const bodyActive = isRunning && status.bodyDetected;
-  const showPreload = !isRunning && preload && (preload.state === 'loading' || preload.state === 'ready');
+  const showPreload =
+    preload !== undefined &&
+    (preload.state === 'loading' || (!isRunning && preload.state === 'ready'));
 
   return (
     <div

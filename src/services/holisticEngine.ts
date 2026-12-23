@@ -15,13 +15,17 @@ const TASKS_VISION_WASM_FALLBACK_URL =
 
 /**
  * Lightest official unified Holistic model published by Google (float16 ~13.7 MB).
- * Contains pose (33), face (468 + 10 iris), and both hands (21 each).
- * No INT8 unified holistic_landmarker.task variant is published upstream.
+ * Tracks full face (468 + 10 iris), both hands (21 each), and 33 body pose landmarks.
  */
 export const HOLISTIC_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/holistic_landmarker/holistic_landmarker/float16/latest/holistic_landmarker.task';
 
 const MODEL_CACHE_NAME = 'visiontrack-mediapipe-v1';
+
+interface RawConnection {
+  start: number;
+  end: number;
+}
 
 interface VisionModule {
   FilesetResolver: {
@@ -32,6 +36,11 @@ interface VisionModule {
       vision: unknown,
       options: Record<string, unknown>
     ): Promise<HolisticLandmarkerInstance>;
+    FACE_LANDMARKS_TESSELATION?: RawConnection[];
+    FACE_LANDMARKS_FACE_OVAL?: RawConnection[];
+  };
+  FaceLandmarker?: {
+    FACE_LANDMARKS_TESSELATION?: RawConnection[];
   };
 }
 
@@ -42,6 +51,8 @@ interface HolisticLandmarkerInstance {
 
 export interface HolisticEngine {
   delegate: 'GPU' | 'CPU';
+  /** Flat Uint16Array of canonical MediaPipe face tessellation edge pairs [a0, b0, ...] */
+  faceTessellationEdges: Uint16Array | null;
   detectFrame: (video: HTMLVideoElement, timestampMs: number) => HolisticFrameResult;
   close: () => void;
 }
@@ -56,7 +67,7 @@ export interface PreloadSnapshot {
   error: unknown;
 }
 
-// Module-level singleton cache so the landmarker is fetched, compiled, and warmed ONCE.
+// Module-level singleton cache: fetched, compiled, and warmed up ONCE in background.
 let engineInstance: HolisticEngine | null = null;
 let enginePromise: Promise<HolisticEngine> | null = null;
 let preloadSnapshot: PreloadSnapshot = {
@@ -87,10 +98,20 @@ export function subscribePreload(listener: (snap: PreloadSnapshot) => void): () 
   };
 }
 
-/**
- * Dynamically imports the official @mediapipe/tasks-vision ESM bundle from
- * jsDelivr CDN (keeps the Vite static bundle tiny and zero-dependency).
- */
+function packConnections(conns: RawConnection[] | undefined): Uint16Array | null {
+  if (!Array.isArray(conns) || conns.length === 0) return null;
+  const arr = new Uint16Array(conns.length * 2);
+  let k = 0;
+  for (let i = 0; i < conns.length; i++) {
+    const c = conns[i];
+    if (typeof c?.start === 'number' && typeof c?.end === 'number') {
+      arr[k++] = c.start;
+      arr[k++] = c.end;
+    }
+  }
+  return k > 0 ? arr.subarray(0, k) : null;
+}
+
 async function importVisionModule(): Promise<{
   mod: VisionModule;
   wasmUrl: string;
@@ -114,11 +135,6 @@ async function importVisionModule(): Promise<{
   }
 }
 
-/**
- * Fetches the holistic_landmarker.task model binary using the browser Cache API
- * directly (so repeat visits load near-instantly even before SW takes control)
- * and streams progress on first download without unnecessary buffer duplication.
- */
 async function fetchModelBuffer(
   url: string,
   onProgress: (p: ModelLoadProgress) => void
@@ -134,24 +150,24 @@ async function fetchModelBuffer(
   }
 
   if (cachedResponse && cachedResponse.ok) {
-    onProgress({ stage: 'Loading cached model', percent: 74 });
+    onProgress({ stage: 'Loading cached model', percent: 76 });
     const buf = new Uint8Array(await cachedResponse.arrayBuffer());
     return { buffer: buf, fromCache: true };
   }
 
+  // Matches <link rel="preload" crossorigin="anonymous"> credentials mode so browser reuses preload
   const response = await fetch(url, { mode: 'cors', credentials: 'same-origin' });
   if (!response.ok) {
     throw new Error(`Model download failed (HTTP ${response.status}).`);
   }
 
-  // Clone into Cache API in the background for instant future launches
   if (typeof caches !== 'undefined') {
     const cloneForCache = response.clone();
     caches
       .open(MODEL_CACHE_NAME)
       .then((cache) => cache.put(url, cloneForCache))
       .catch(() => {
-        // Ignore storage quota limitations
+        // Ignore storage quota errors
       });
   }
 
@@ -202,25 +218,31 @@ async function fetchModelBuffer(
 }
 
 /**
- * Runs a single tiny blank frame through the newly compiled landmarker so
- * WebGL/TFLite shader & delegate initialization finishes before the first live
- * camera frame arrives.
+ * Warms up WebGL shaders & TFLite kernels in the background with two tiny frames
+ * so the user's VERY FIRST live camera frame executes at full speed with zero stall.
  */
-function warmupInstance(instance: HolisticLandmarkerInstance): void {
-  if (typeof document === 'undefined') return;
+function warmupInstance(instance: HolisticLandmarkerInstance): number {
+  let ts = 1;
+  if (typeof document === 'undefined') return ts;
   try {
     const canvas = document.createElement('canvas');
-    canvas.width = 64;
-    canvas.height = 64;
+    canvas.width = 160;
+    canvas.height = 120;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = '#000000';
-      ctx.fillRect(0, 0, 64, 64);
+      ctx.fillStyle = '#080b12';
+      ctx.fillRect(0, 0, 160, 120);
+      // Light neutral gradient triggers realistic input normalization path
+      ctx.fillStyle = '#202636';
+      ctx.fillRect(48, 24, 64, 72);
     }
-    instance.detectForVideo(canvas, 0);
+    instance.detectForVideo(canvas, ts);
+    ts += 16;
+    instance.detectForVideo(canvas, ts);
   } catch {
-    // Non-fatal: some drivers throw on synthetic canvas warm-up
+    // Non-fatal on restricted drivers
   }
+  return ts;
 }
 
 async function initializeSingleton(): Promise<HolisticEngine> {
@@ -230,7 +252,7 @@ async function initializeSingleton(): Promise<HolisticEngine> {
 
   report({ stage: 'Loading vision runtime', percent: 6 });
 
-  // Download JS runtime + model binary in parallel for maximum speed
+  // Download runtime module + model binary simultaneously
   const visionModulePromise = importVisionModule();
   const modelPromise = fetchModelBuffer(HOLISTIC_MODEL_URL, report).catch(
     () => null
@@ -239,7 +261,6 @@ async function initializeSingleton(): Promise<HolisticEngine> {
   const { mod, wasmUrl } = await visionModulePromise;
   report({ stage: 'Initializing WebAssembly engine', percent: 18 });
 
-  // Resolve WASM fileset in parallel with remaining model download
   const [vision, modelRes] = await Promise.all([
     mod.FilesetResolver.forVisionTasks(wasmUrl),
     modelPromise,
@@ -248,11 +269,15 @@ async function initializeSingleton(): Promise<HolisticEngine> {
   const modelBuffer = modelRes?.buffer ?? null;
   const fromCache = modelRes?.fromCache ?? false;
 
+  // Pack real canonical MediaPipe FaceMesh triangulation ONCE into a flat Uint16Array
+  const faceTessellationEdges =
+    packConnections(mod.HolisticLandmarker.FACE_LANDMARKS_TESSELATION) ??
+    packConnections(mod.FaceLandmarker?.FACE_LANDMARKS_TESSELATION);
+
   const sharedOptions = {
     runningMode: 'VIDEO',
     outputFaceBlendshapes: false,
     outputPoseSegmentationMasks: false,
-    // Tuned for stable hands/fingers, lips, eyes, and pose without flicker or dropouts
     minFaceDetectionConfidence: 0.4,
     minFacePresenceConfidence: 0.4,
     minHandLandmarksConfidence: 0.4,
@@ -269,11 +294,9 @@ async function initializeSingleton(): Promise<HolisticEngine> {
 
   let instance: HolisticLandmarkerInstance;
   let delegate: 'GPU' | 'CPU' = 'GPU';
-  let lastTimestampMs = 0;
 
   report({ stage: 'Starting GPU tracker', percent: 86 });
   try {
-    // Keep a separate view only if GPU creation might consume/detach the buffer
     const gpuBuffer = modelBuffer ? modelBuffer.slice() : null;
     instance = await mod.HolisticLandmarker.createFromOptions(vision, {
       ...sharedOptions,
@@ -290,19 +313,18 @@ async function initializeSingleton(): Promise<HolisticEngine> {
   }
 
   report({ stage: 'Warming up tracker', percent: 96 });
-  warmupInstance(instance);
+  let lastTimestampMs = warmupInstance(instance);
 
   const engine: HolisticEngine = {
     delegate,
+    faceTessellationEdges,
     detectFrame(video: HTMLVideoElement, timestampMs: number): HolisticFrameResult {
-      // Strictly monotonic timestamp (> lastTimestampMs) prevents MediaPipe frame rejection
       const safeTs = timestampMs > lastTimestampMs ? timestampMs : lastTimestampMs + 1;
       lastTimestampMs = safeTs;
       const raw = instance.detectForVideo(video, safeTs);
       return normalizeHolisticResult(raw);
     },
     close() {
-      // Keep singleton alive across start/stop & camera switches; explicit dispose only
       try {
         instance.close();
       } catch {
@@ -328,8 +350,8 @@ async function initializeSingleton(): Promise<HolisticEngine> {
 }
 
 /**
- * Returns the shared HolisticLandmarker singleton, starting load immediately
- * if not yet started. Safe to call eagerly on page load and again on Start Camera.
+ * Returns the shared HolisticLandmarker singleton, starting immediately if not
+ * yet initialized. Safe to call eagerly on load and concurrently from Start Camera.
  */
 export function ensureHolisticEngine(): Promise<HolisticEngine> {
   if (engineInstance) return Promise.resolve(engineInstance);
@@ -355,24 +377,14 @@ export function ensureHolisticEngine(): Promise<HolisticEngine> {
 }
 
 /**
- * Kicks off non-blocking background preload during browser idle time so the
- * model & WASM download before the user even taps Start Camera.
+ * Starts full preload + kernel warm-up immediately on page load (no idle delay)
+ * so the tracker is already compiled and warm before Start Camera is tapped.
  */
 export function startBackgroundPreload(): void {
   if (engineInstance || enginePromise || typeof window === 'undefined') return;
-  const run = () => {
-    void ensureHolisticEngine().catch(() => {
-      // Handled silently in background; Start Camera will surface retryable error if needed
-    });
-  };
-  const win = window as Window & {
-    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
-  };
-  if (typeof win.requestIdleCallback === 'function') {
-    win.requestIdleCallback(run, { timeout: 600 });
-  } else {
-    globalThis.setTimeout(run, 150);
-  }
+  void ensureHolisticEngine().catch(() => {
+    // Non-blocking background failure; surfaced cleanly with Retry when camera opens
+  });
 }
 
 export function getLoadedEngine(): HolisticEngine | null {

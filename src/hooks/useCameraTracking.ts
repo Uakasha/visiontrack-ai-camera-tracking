@@ -67,7 +67,7 @@ export function useCameraTracking(layers: LayerVisibility) {
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
-  const engineRef = useRef<HolisticEngine | null>(null);
+  const engineRef = useRef<HolisticEngine | null>(getLoadedEngine());
   const rafRef = useRef<number | null>(null);
   const rvfcRef = useRef<number | null>(null);
   const usingRvfcRef = useRef<boolean>(false);
@@ -76,7 +76,7 @@ export function useCameraTracking(layers: LayerVisibility) {
 
   const layersRef = useRef<LayerVisibility>(layers);
   const stabilizerRef = useRef<HolisticTemporalStabilizer>(
-    new HolisticTemporalStabilizer(200)
+    new HolisticTemporalStabilizer(180)
   );
   const qualityRef = useRef<AdaptiveQualityController>(
     new AdaptiveQualityController('high')
@@ -116,7 +116,7 @@ export function useCameraTracking(layers: LayerVisibility) {
   const [flashKey, setFlashKey] = useState<number>(0);
   const [captureFeedback, setCaptureFeedback] = useState<string | null>(null);
 
-  // Kick off eager non-blocking background preload immediately on page load
+  // Immediately preload & warm up MediaPipe singleton on page load (zero idle delay)
   useEffect(() => {
     const unsubscribe = subscribePreload((snap) => {
       setPreload(snap);
@@ -131,7 +131,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     return unsubscribe;
   }, []);
 
-  // Pause inference while the tab is hidden to save battery and GPU/CPU
+  // Pause inference while tab is hidden
   useEffect(() => {
     const handleVisibility = () => {
       tabHiddenRef.current = document.hidden;
@@ -145,7 +145,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, []);
 
-  // Keep latest layer toggles synced without restarting camera or engine
+  // Re-render current cached landmarks instantaneously when layer toggles change
   useEffect(() => {
     layersRef.current = layers;
     if (phase === 'running') {
@@ -168,7 +168,8 @@ export function useCameraTracking(layers: LayerVisibility) {
             layers,
             mirrored: mirroredRef.current,
             glowScale: q.glowIntensity,
-            faceDotStride: q.faceDotStride,
+            tessellationStride: q.tessellationStride,
+            faceTessellationEdges: engineRef.current?.faceTessellationEdges ?? null,
             drawBody: true,
           });
         }
@@ -176,7 +177,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     }
   }, [layers, phase]);
 
-  // Keep canvas resolution synced to container size & capped DPR (max 1.5)
+  // Keep canvas matched to stage CSS dimensions & DPR capped at 1.5
   const syncCanvasSize = useCallback(() => {
     const canvas = canvasRef.current;
     const container = stageRef.current;
@@ -214,7 +215,6 @@ export function useCameraTracking(layers: LayerVisibility) {
     };
   }, [syncCanvasSize]);
 
-  // Track fullscreen changes
   useEffect(() => {
     const handleFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
@@ -232,7 +232,7 @@ export function useCameraTracking(layers: LayerVisibility) {
         try {
           tracks[i].stop();
         } catch {
-          // Ignore track stop errors
+          // Ignore stop errors
         }
       }
       streamRef.current = null;
@@ -288,7 +288,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     frameCounterRef.current = 0;
     fpsMeterRef.current.reset();
     setError(null);
-    // Keep loaded engine singleton alive for instant restart!
+    // Warm singleton stays alive so restarting is instant
     setStatus((prev) => ({
       ...INITIAL_STATUS,
       delegate: prev.delegate,
@@ -313,11 +313,13 @@ export function useCameraTracking(layers: LayerVisibility) {
       const canvas = canvasRef.current;
       const engine = engineRef.current;
 
-      if (!video || !canvas || !engine || !streamRef.current) {
+      if (!video || !canvas || !streamRef.current) {
         return;
       }
 
-      if (tabHiddenRef.current || inferenceBusyRef.current) {
+      // If engine is still finishing background load, show live video seamlessly
+      // and snap straight into inference on the very first frame once ready.
+      if (!engine || tabHiddenRef.current || inferenceBusyRef.current) {
         return;
       }
 
@@ -345,11 +347,12 @@ export function useCameraTracking(layers: LayerVisibility) {
         qualityRef.current.recordInference(inferMs);
         const q = qualityRef.current.getSettings();
 
-        const stabilized = stabilizerRef.current.update(raw, t0);
+        // Apply One Euro smoothing + capped velocity prediction using live measured latency
+        const stabilized = stabilizerRef.current.update(raw, t0, q.emaInferenceMs);
         frameCounterRef.current += 1;
 
-        // Under performance tier, reuse previous body pose on alternate frames while
-        // always updating hands + all 21 fingers, eyes, and lips every single frame!
+        // Under heavy load, reuse previous body pose on alternate frames while
+        // always tracking hands+fingers, eyes/irises, lips, nose & jawline every frame!
         if (q.bodyFrameStride > 1 && frameCounterRef.current % q.bodyFrameStride !== 0) {
           stabilized.poseLandmarks = lastPoseHoldRef.current;
         } else {
@@ -372,13 +375,14 @@ export function useCameraTracking(layers: LayerVisibility) {
             layers: layersRef.current,
             mirrored: mirroredRef.current,
             glowScale: q.glowIntensity,
-            faceDotStride: q.faceDotStride,
+            tessellationStride: q.tessellationStride,
+            faceTessellationEdges: engine.faceTessellationEdges,
             drawBody: true,
           });
         }
 
         const fps = fpsMeterRef.current.tick(t0);
-        // Throttle React status updates to ~3 Hz (320ms) to avoid frame jitter
+        // Throttle React status updates to ~3 Hz
         if (t0 - lastStatusCommitMsRef.current >= 320) {
           lastStatusCommitMsRef.current = t0;
           setStatus({
@@ -390,7 +394,7 @@ export function useCameraTracking(layers: LayerVisibility) {
           });
         }
       } catch {
-        // Ignore single transient frame error without disrupting live tracking
+        // Skip single transient frame error cleanly
       } finally {
         inferenceBusyRef.current = false;
       }
@@ -418,7 +422,6 @@ export function useCameraTracking(layers: LayerVisibility) {
     }
   }, [stopLoop]);
 
-  // Efficient capture resolution: ideal 640x480, max 960x720, ideal 30fps
   const requestCameraStream = useCallback(
     async (targetFacing: CameraFacing): Promise<MediaStream> => {
       const constraints: MediaStreamConstraints = {
@@ -469,6 +472,11 @@ export function useCameraTracking(layers: LayerVisibility) {
     }
   }, []);
 
+  /**
+   * Instant Start: runs getUserMedia and tracker readiness strictly in parallel,
+   * displays live camera immediately with zero blocking spinner, and runs
+   * holistic inference on the very first ready frame.
+   */
   const startCamera = useCallback(
     async (overrideFacing?: CameraFacing) => {
       const targetFacing = overrideFacing ?? facingRef.current;
@@ -493,9 +501,28 @@ export function useCameraTracking(layers: LayerVisibility) {
       setError(null);
       setPhase('requesting-camera');
 
-      // Run camera permission + MediaPipe singleton initialization IN PARALLEL
+      // Kick off camera + engine promise truly in parallel (no-op if engine already warm!)
       const enginePromise = ensureHolisticEngine();
       const cameraPromise = requestCameraStream(targetFacing);
+
+      // Handle engine resolution asynchronously without ever blocking live video
+      enginePromise
+        .then((loaded) => {
+          if (sessionTokenRef.current !== token) return;
+          engineRef.current = loaded;
+          lastVideoTimeRef.current = -1; // Force immediate inference on next video frame
+          setStatus((prev) => ({
+            ...prev,
+            delegate: loaded.delegate,
+          }));
+        })
+        .catch((err) => {
+          if (sessionTokenRef.current !== token || !streamRef.current) return;
+          stopLoop();
+          stopStreamTracks();
+          setError(classifyModelError(err));
+          setPhase('error');
+        });
 
       let stream: MediaStream;
       try {
@@ -528,28 +555,19 @@ export function useCameraTracking(layers: LayerVisibility) {
         return;
       }
 
-      let engine = getLoadedEngine();
-      if (!engine) {
-        setPhase('loading-model');
-        try {
-          engine = await enginePromise;
-        } catch (err) {
-          if (sessionTokenRef.current !== token) return;
-          stopStreamTracks();
-          setError(classifyModelError(err));
-          setPhase('error');
-          return;
-        }
-      }
-
       if (sessionTokenRef.current !== token) return;
 
-      engineRef.current = engine;
+      const warmEngine = getLoadedEngine();
+      if (warmEngine) {
+        engineRef.current = warmEngine;
+      }
+
       syncCanvasSize();
       setStatus({
         ...INITIAL_STATUS,
-        delegate: engine.delegate,
+        delegate: warmEngine?.delegate ?? null,
       });
+      // Immediately transition to running so live video shows with ZERO delay
       setPhase('running');
       startTrackingLoop();
     },
@@ -627,6 +645,7 @@ export function useCameraTracking(layers: LayerVisibility) {
       result: lastResultRef.current,
       layers: layersRef.current,
       mirrored: mirroredRef.current,
+      faceTessellationEdges: engineRef.current?.faceTessellationEdges ?? null,
       dpr,
     });
 
@@ -662,7 +681,6 @@ export function useCameraTracking(layers: LayerVisibility) {
     }
   }, []);
 
-  // Tear down camera stream & loop on unmount, preserving warm singleton across re-mounts
   useEffect(() => {
     return () => {
       sessionTokenRef.current += 1;
