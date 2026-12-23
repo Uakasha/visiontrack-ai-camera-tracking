@@ -1,4 +1,7 @@
-const CACHE_VERSION = 'visiontrack-v1';
+const APP_CACHE_VERSION = 'visiontrack-app-v2';
+const MODEL_CACHE_VERSION = 'visiontrack-mediapipe-v1';
+const ACTIVE_CACHES = new Set([APP_CACHE_VERSION, MODEL_CACHE_VERSION]);
+
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
@@ -10,10 +13,26 @@ const APP_SHELL_ASSETS = [
   './apple-touch-icon.png',
 ];
 
+function isMediaPipeAsset(url) {
+  if (
+    url.hostname === 'cdn.jsdelivr.net' &&
+    url.pathname.includes('/@mediapipe/tasks-vision')
+  ) {
+    return true;
+  }
+  if (
+    url.hostname === 'storage.googleapis.com' &&
+    url.pathname.includes('/mediapipe-models/holistic_landmarker/')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
-      .open(CACHE_VERSION)
+      .open(APP_CACHE_VERSION)
       .then((cache) => cache.addAll(APP_SHELL_ASSETS))
       .then(() => self.skipWaiting())
       .catch(() => self.skipWaiting())
@@ -27,7 +46,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key !== CACHE_VERSION && key.startsWith('visiontrack-'))
+            .filter((key) => key.startsWith('visiontrack-') && !ACTIVE_CACHES.has(key))
             .map((key) => caches.delete(key))
         )
       )
@@ -40,9 +59,26 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-
-  // Never intercept browser extensions or non-http(s) requests
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+
+  // MediaPipe WASM, JS runtime, and holistic_landmarker.task: aggressive cache-first
+  if (isMediaPipeAsset(url)) {
+    event.respondWith(
+      caches.open(MODEL_CACHE_VERSION).then(async (cache) => {
+        const cached = await cache.match(request, { ignoreVary: true });
+        if (cached) return cached;
+
+        const response = await fetch(request);
+        if (response.ok && response.status === 200) {
+          cache.put(request, response.clone()).catch(() => {
+            // Ignore quota errors on very low-storage devices
+          });
+        }
+        return response;
+      })
+    );
+    return;
+  }
 
   // Same-origin navigation requests: network-first with cached app shell fallback
   if (request.mode === 'navigate' && url.origin === self.location.origin) {
@@ -51,7 +87,7 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put('./index.html', copy));
+            caches.open(APP_CACHE_VERSION).then((cache) => cache.put('./index.html', copy));
           }
           return response;
         })
@@ -68,7 +104,7 @@ self.addEventListener('fetch', (event) => {
           .then((response) => {
             if (response.ok) {
               const copy = response.clone();
-              caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
+              caches.open(APP_CACHE_VERSION).then((cache) => cache.put(request, copy));
             }
             return response;
           })
@@ -79,7 +115,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Cache Google Fonts stylesheets and font files for offline typography
+  // Google Fonts: cache-first for offline typography
   if (
     url.hostname === 'fonts.googleapis.com' ||
     url.hostname === 'fonts.gstatic.com'
@@ -91,7 +127,7 @@ self.addEventListener('fetch', (event) => {
           .then((response) => {
             if (response.ok || response.type === 'opaque') {
               const copy = response.clone();
-              caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
+              caches.open(APP_CACHE_VERSION).then((cache) => cache.put(request, copy));
             }
             return response;
           })

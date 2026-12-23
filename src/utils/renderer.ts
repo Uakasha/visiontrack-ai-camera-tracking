@@ -22,11 +22,7 @@ import {
   RIGHT_IRIS_CENTER,
   RIGHT_IRIS_LOOP,
 } from './landmarks';
-import {
-  computeVideoProjection,
-  projectLandmark,
-  type VideoProjection,
-} from './trackingMath';
+import { computeVideoProjection, type VideoProjection } from './trackingMath';
 
 export interface RenderOptions {
   ctx: CanvasRenderingContext2D;
@@ -39,36 +35,67 @@ export interface RenderOptions {
   mirrored: boolean;
   glowScale?: number;
   faceDotStride?: number;
+  drawBody?: boolean;
 }
 
-function drawClosedLoop(
+// Reusable zero-allocation scratch buffers for hot-loop landmark projection
+const handX = new Float32Array(21);
+const handY = new Float32Array(21);
+const poseX = new Float32Array(33);
+const poseY = new Float32Array(33);
+const poseVis = new Float32Array(33);
+
+// Precomputed joint list for pose drawing without Set iteration allocations
+const POSE_JOINT_LIST: readonly number[] = Array.from(POSE_MAIN_JOINTS);
+const POSE_JOINT_COLORS: readonly string[] = POSE_JOINT_LIST.map(
+  (idx) => POSE_JOINT_COLOR[idx] ?? '#38bdf8'
+);
+
+// Inline projection helper avoiding per-point object allocations
+function projX(
+  xNorm: number,
+  offsetX: number,
+  drawWidth: number,
+  viewportWidth: number,
+  mirrored: boolean
+): number {
+  const rawX = offsetX + xNorm * drawWidth;
+  return mirrored ? viewportWidth - rawX : rawX;
+}
+
+function traceLoop(
   ctx: CanvasRenderingContext2D,
   landmarks: NormalizedLandmark[],
   indices: readonly number[],
-  projection: VideoProjection,
+  offsetX: number,
+  offsetY: number,
+  drawWidth: number,
+  drawHeight: number,
   viewportWidth: number,
   mirrored: boolean,
   closePath = true
 ): boolean {
   let started = false;
-  ctx.beginPath();
   for (let i = 0; i < indices.length; i++) {
     const lm = landmarks[indices[i]];
     if (!lm) continue;
-    const p = projectLandmark(lm, projection, viewportWidth, mirrored);
+    const x = projX(lm.x, offsetX, drawWidth, viewportWidth, mirrored);
+    const y = offsetY + lm.y * drawHeight;
     if (!started) {
-      ctx.moveTo(p.x, p.y);
+      ctx.moveTo(x, y);
       started = true;
     } else {
-      ctx.lineTo(p.x, p.y);
+      ctx.lineTo(x, y);
     }
   }
-  if (started && closePath) {
-    ctx.closePath();
-  }
+  if (started && closePath) ctx.closePath();
   return started;
 }
 
+/**
+ * Fast, shadowBlur-free neon hand renderer using batched wide translucent glow
+ * under-strokes + crisp bright core strokes + batched joint dots per finger.
+ */
 function drawHand(
   ctx: CanvasRenderingContext2D,
   landmarks: NormalizedLandmark[],
@@ -79,96 +106,109 @@ function drawHand(
 ): void {
   if (landmarks.length < 21) return;
 
-  const pts = landmarks.map((lm) =>
-    projectLandmark(lm, projection, viewportWidth, mirrored)
-  );
+  const { offsetX, offsetY, drawWidth, drawHeight } = projection;
+  for (let i = 0; i < 21; i++) {
+    const lm = landmarks[i];
+    handX[i] = projX(lm.x, offsetX, drawWidth, viewportWidth, mirrored);
+    handY[i] = offsetY + lm.y * drawHeight;
+  }
 
-  // Scale stroke & joint size naturally with frame width
-  const unit = Math.max(0.75, Math.min(1.5, Math.min(viewportWidth, projection.drawHeight) / 680));
+  const unit = Math.max(0.75, Math.min(1.45, Math.min(viewportWidth, drawHeight) / 620));
+  const useGlow = glowScale > 0.15;
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Palm bridge connections (subtle luminous white/silver)
-  ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
+  // Palm bridge connections (single batched path)
+  ctx.strokeStyle = HAND_PALM_COLOR;
+  ctx.globalAlpha = 0.5;
   ctx.lineWidth = 2.0 * unit;
-  ctx.shadowColor = HAND_PALM_COLOR;
-  ctx.shadowBlur = 5 * glowScale;
   ctx.beginPath();
-  for (const [a, b] of HAND_PALM_CONNECTIONS) {
-    ctx.moveTo(pts[a].x, pts[a].y);
-    ctx.lineTo(pts[b].x, pts[b].y);
+  for (let i = 0; i < HAND_PALM_CONNECTIONS.length; i++) {
+    const pair = HAND_PALM_CONNECTIONS[i];
+    ctx.moveTo(handX[pair[0]], handY[pair[0]]);
+    ctx.lineTo(handX[pair[1]], handY[pair[1]]);
   }
   ctx.stroke();
 
-  // Wrist root joint
-  ctx.fillStyle = '#f8fafc';
-  ctx.shadowColor = '#38bdf8';
-  ctx.shadowBlur = 10 * glowScale;
-  ctx.beginPath();
-  ctx.arc(pts[0].x, pts[0].y, 4.6 * unit, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Each finger drawn in its own vivid neon hue with larger glowing fingertips
-  for (const finger of FINGER_GROUPS) {
-    ctx.strokeStyle = finger.color;
-    ctx.lineWidth = 2.8 * unit;
-    ctx.shadowColor = finger.glow;
-    ctx.shadowBlur = 10 * glowScale;
+  // Pass 1: per-finger bones (glow under-stroke + crisp core stroke)
+  for (let f = 0; f < FINGER_GROUPS.length; f++) {
+    const finger = FINGER_GROUPS[f];
     ctx.beginPath();
-    for (const [a, b] of finger.connections) {
-      ctx.moveTo(pts[a].x, pts[a].y);
-      ctx.lineTo(pts[b].x, pts[b].y);
+    for (let c = 0; c < finger.connections.length; c++) {
+      const pair = finger.connections[c];
+      ctx.moveTo(handX[pair[0]], handY[pair[0]]);
+      ctx.lineTo(handX[pair[1]], handY[pair[1]]);
     }
+
+    if (useGlow) {
+      ctx.strokeStyle = finger.glow;
+      ctx.globalAlpha = 0.28 * glowScale;
+      ctx.lineWidth = 7.4 * unit;
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = finger.color;
+    ctx.globalAlpha = 0.96;
+    ctx.lineWidth = 2.7 * unit;
     ctx.stroke();
 
-    // Knuckle/phalanx joints
-    for (const idx of finger.indices) {
-      const p = pts[idx];
-      const isTip = idx === finger.tip;
-      if (isTip) {
-        // Soft outer neon halo on fingertip
-        ctx.save();
-        ctx.fillStyle = finger.color;
-        ctx.globalAlpha = 0.28;
-        ctx.shadowColor = finger.glow;
-        ctx.shadowBlur = 16 * glowScale;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 9.5 * unit, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
+    // Knuckle discs & outer fingertip halo batched per finger color
+    ctx.fillStyle = finger.color;
+    if (useGlow) {
+      const tx = handX[finger.tip];
+      const ty = handY[finger.tip];
+      const haloR = 10.5 * unit;
+      ctx.globalAlpha = 0.24 * glowScale;
+      ctx.beginPath();
+      ctx.arc(tx, ty, haloR, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
-        // Crisp bright fingertip disc
-        ctx.fillStyle = finger.color;
-        ctx.shadowColor = finger.glow;
-        ctx.shadowBlur = 14 * glowScale;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 5.6 * unit, 0, Math.PI * 2);
-        ctx.fill();
+    ctx.globalAlpha = 0.98;
+    ctx.beginPath();
+    const tipIdx = finger.tip;
+    for (let j = 0; j < finger.indices.length; j++) {
+      const idx = finger.indices[j];
+      const r = idx === tipIdx ? 5.3 * unit : 3.1 * unit;
+      const x = handX[idx];
+      const y = handY[idx];
+      ctx.moveTo(x + r, y);
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+    }
+    ctx.fill();
+  }
 
-        // White luminous core
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.2 * unit, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = finger.color;
-        ctx.shadowColor = finger.glow;
-        ctx.shadowBlur = 6 * glowScale;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 3.2 * unit, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.shadowBlur = 0;
-        ctx.fillStyle = '#f8fafc';
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 1.2 * unit, 0, Math.PI * 2);
-        ctx.fill();
-      }
+  // Pass 2: crisp white luminous inner cores batched across the entire hand
+  ctx.fillStyle = '#ffffff';
+  ctx.globalAlpha = 0.95;
+  ctx.beginPath();
+  // Wrist root
+  const wristR = 2.2 * unit;
+  ctx.moveTo(handX[0] + wristR, handY[0]);
+  ctx.arc(handX[0], handY[0], wristR, 0, Math.PI * 2);
+  for (let f = 0; f < FINGER_GROUPS.length; f++) {
+    const finger = FINGER_GROUPS[f];
+    for (let j = 0; j < finger.indices.length; j++) {
+      const idx = finger.indices[j];
+      const r = idx === finger.tip ? 2.1 * unit : 1.15 * unit;
+      const x = handX[idx];
+      const y = handY[idx];
+      ctx.moveTo(x + r, y);
+      ctx.arc(x, y, r, 0, Math.PI * 2);
     }
   }
+  ctx.fill();
+
+  // Wrist ring accent
+  ctx.strokeStyle = '#38bdf8';
+  ctx.globalAlpha = 0.78;
+  ctx.lineWidth = 1.7 * unit;
+  ctx.beginPath();
+  const wrOuter = 4.6 * unit;
+  ctx.arc(handX[0], handY[0], wrOuter, 0, Math.PI * 2);
+  ctx.stroke();
 
   ctx.restore();
 }
@@ -184,41 +224,55 @@ function drawFaceMesh(
 ): void {
   if (landmarks.length < 468) return;
 
-  const unit = Math.max(0.75, Math.min(1.4, Math.min(viewportWidth, projection.drawHeight) / 680));
+  const { offsetX, offsetY, drawWidth, drawHeight } = projection;
+  const unit = Math.max(0.75, Math.min(1.35, Math.min(viewportWidth, drawHeight) / 620));
 
   ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
 
   // Subtle teal face oval outline
-  ctx.strokeStyle = 'rgba(45, 212, 191, 0.36)';
-  ctx.lineWidth = 1.2 * unit;
-  ctx.shadowColor = '#2dd4bf';
-  ctx.shadowBlur = 5 * glowScale;
+  ctx.beginPath();
   if (
-    drawClosedLoop(
+    traceLoop(
       ctx,
       landmarks,
       FACE_OVAL_LOOP,
-      projection,
+      offsetX,
+      offsetY,
+      drawWidth,
+      drawHeight,
       viewportWidth,
       mirrored,
       true
     )
   ) {
+    if (glowScale > 0.25) {
+      ctx.strokeStyle = '#2dd4bf';
+      ctx.globalAlpha = 0.14 * glowScale;
+      ctx.lineWidth = 4.0 * unit;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#2dd4bf';
+    ctx.globalAlpha = 0.36;
+    ctx.lineWidth = 1.2 * unit;
     ctx.stroke();
   }
 
-  // Batched 468 cyan/teal mesh dots in a single path for fast 60fps Canvas draws
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = 'rgba(34, 211, 238, 0.56)';
+  // Single batched path for 468 cyan/teal face mesh dots
+  ctx.fillStyle = '#22d3ee';
+  ctx.globalAlpha = 0.56;
   const radius = Math.max(1.0, 1.3 * unit);
   const count = Math.min(468, landmarks.length);
+  const step = Math.max(1, faceDotStride);
   ctx.beginPath();
-  for (let i = 0; i < count; i += faceDotStride) {
+  for (let i = 0; i < count; i += step) {
     const lm = landmarks[i];
     if (!lm) continue;
-    const p = projectLandmark(lm, projection, viewportWidth, mirrored);
-    ctx.moveTo(p.x + radius, p.y);
-    ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
+    const x = projX(lm.x, offsetX, drawWidth, viewportWidth, mirrored);
+    const y = offsetY + lm.y * drawHeight;
+    ctx.moveTo(x + radius, y);
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
   }
   ctx.fill();
 
@@ -235,37 +289,37 @@ function drawEyesAndMouth(
 ): void {
   if (landmarks.length < 400) return;
 
-  const unit = Math.max(0.8, Math.min(1.45, Math.min(viewportWidth, projection.drawHeight) / 680));
+  const { offsetX, offsetY, drawWidth, drawHeight } = projection;
+  const unit = Math.max(0.8, Math.min(1.4, Math.min(viewportWidth, drawHeight) / 620));
+  const useGlow = glowScale > 0.15;
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Eyebrows (soft electric sky tint)
-  ctx.strokeStyle = 'rgba(125, 211, 252, 0.65)';
-  ctx.lineWidth = 1.5 * unit;
-  ctx.shadowColor = '#38bdf8';
-  ctx.shadowBlur = 5 * glowScale;
-  for (const brow of [LEFT_EYEBROW_PATH, RIGHT_EYEBROW_PATH]) {
-    if (
-      drawClosedLoop(ctx, landmarks, brow, projection, viewportWidth, mirrored, false)
-    ) {
-      ctx.stroke();
-    }
-  }
+  // Both eyebrows batched together
+  ctx.beginPath();
+  traceLoop(ctx, landmarks, LEFT_EYEBROW_PATH, offsetX, offsetY, drawWidth, drawHeight, viewportWidth, mirrored, false);
+  traceLoop(ctx, landmarks, RIGHT_EYEBROW_PATH, offsetX, offsetY, drawWidth, drawHeight, viewportWidth, mirrored, false);
+  ctx.strokeStyle = '#38bdf8';
+  ctx.globalAlpha = 0.65;
+  ctx.lineWidth = 1.55 * unit;
+  ctx.stroke();
 
-  // Eye contours (vivid luminous cyan/aqua)
-  ctx.strokeStyle = '#67e8f9';
-  ctx.lineWidth = 2.0 * unit;
-  ctx.shadowColor = '#06b6d4';
-  ctx.shadowBlur = 11 * glowScale;
-  for (const eye of [LEFT_EYE_LOOP, RIGHT_EYE_LOOP]) {
-    if (
-      drawClosedLoop(ctx, landmarks, eye, projection, viewportWidth, mirrored, true)
-    ) {
-      ctx.stroke();
-    }
+  // Both eye contours batched together (glow under-stroke + vivid cyan line)
+  ctx.beginPath();
+  traceLoop(ctx, landmarks, LEFT_EYE_LOOP, offsetX, offsetY, drawWidth, drawHeight, viewportWidth, mirrored, true);
+  traceLoop(ctx, landmarks, RIGHT_EYE_LOOP, offsetX, offsetY, drawWidth, drawHeight, viewportWidth, mirrored, true);
+  if (useGlow) {
+    ctx.strokeStyle = '#06b6d4';
+    ctx.globalAlpha = 0.28 * glowScale;
+    ctx.lineWidth = 5.2 * unit;
+    ctx.stroke();
   }
+  ctx.strokeStyle = '#67e8f9';
+  ctx.globalAlpha = 0.98;
+  ctx.lineWidth = 1.95 * unit;
+  ctx.stroke();
 
   // Irises (when Holistic supplies landmarks 468..477)
   if (landmarks.length >= 478) {
@@ -273,83 +327,99 @@ function drawEyesAndMouth(
       { loop: LEFT_IRIS_LOOP, center: LEFT_IRIS_CENTER },
       { loop: RIGHT_IRIS_LOOP, center: RIGHT_IRIS_CENTER },
     ];
-    for (const iris of irises) {
+    for (let k = 0; k < irises.length; k++) {
+      const iris = irises[k];
       const centerLm = landmarks[iris.center];
       if (!centerLm) continue;
-      const c = projectLandmark(centerLm, projection, viewportWidth, mirrored);
+      const cx = projX(centerLm.x, offsetX, drawWidth, viewportWidth, mirrored);
+      const cy = offsetY + centerLm.y * drawHeight;
 
-      // Compute iris radius dynamically from loop points
       let avgR = 0;
       let valid = 0;
-      for (const idx of iris.loop) {
-        const edgeLm = landmarks[idx];
+      for (let i = 0; i < iris.loop.length; i++) {
+        const edgeLm = landmarks[iris.loop[i]];
         if (!edgeLm) continue;
-        const e = projectLandmark(edgeLm, projection, viewportWidth, mirrored);
-        avgR += Math.hypot(e.x - c.x, e.y - c.y);
+        const ex = projX(edgeLm.x, offsetX, drawWidth, viewportWidth, mirrored);
+        const ey = offsetY + edgeLm.y * drawHeight;
+        avgR += Math.hypot(ex - cx, ey - cy);
         valid++;
       }
       const r = valid > 0 ? Math.max(2.5 * unit, avgR / valid) : 4 * unit;
 
-      // Glowing iris ring
+      if (useGlow) {
+        ctx.fillStyle = '#22d3ee';
+        ctx.globalAlpha = 0.24 * glowScale;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 1.45, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
       ctx.strokeStyle = '#a5f3fc';
-      ctx.lineWidth = 1.6 * unit;
-      ctx.shadowColor = '#22d3ee';
-      ctx.shadowBlur = 12 * glowScale;
+      ctx.globalAlpha = 0.95;
+      ctx.lineWidth = 1.55 * unit;
       ctx.beginPath();
-      ctx.arc(c.x, c.y, r, 0, Math.PI * 2);
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Subtle translucent iris wash
-      ctx.fillStyle = 'rgba(34, 211, 238, 0.2)';
-      ctx.fill();
-
-      // Bright pupil dot
       ctx.fillStyle = '#e0f2fe';
-      ctx.shadowColor = '#38bdf8';
-      ctx.shadowBlur = 10 * glowScale;
+      ctx.globalAlpha = 0.96;
       ctx.beginPath();
-      ctx.arc(c.x, c.y, Math.max(1.8, r * 0.34), 0, Math.PI * 2);
+      ctx.arc(cx, cy, Math.max(1.8, r * 0.34), 0, Math.PI * 2);
       ctx.fill();
     }
   }
 
-  // Lips outer contour (vivid pink/rose)
-  ctx.strokeStyle = '#fb7185';
-  ctx.lineWidth = 2.2 * unit;
-  ctx.shadowColor = '#f43f5e';
-  ctx.shadowBlur = 12 * glowScale;
+  // Outer lip contour (glow + translucent wash + vivid pink/rose outline)
+  ctx.beginPath();
   if (
-    drawClosedLoop(
+    traceLoop(
       ctx,
       landmarks,
       LIPS_OUTER_LOOP,
-      projection,
+      offsetX,
+      offsetY,
+      drawWidth,
+      drawHeight,
       viewportWidth,
       mirrored,
       true
     )
   ) {
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(244, 63, 94, 0.1)';
+    ctx.fillStyle = '#f43f5e';
+    ctx.globalAlpha = 0.12;
     ctx.fill();
+
+    if (useGlow) {
+      ctx.strokeStyle = '#f43f5e';
+      ctx.globalAlpha = 0.26 * glowScale;
+      ctx.lineWidth = 6.0 * unit;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = '#fb7185';
+    ctx.globalAlpha = 0.98;
+    ctx.lineWidth = 2.15 * unit;
+    ctx.stroke();
   }
 
-  // Lips inner contour (bright magenta/pink)
-  ctx.strokeStyle = '#f9a8d4';
-  ctx.lineWidth = 1.4 * unit;
-  ctx.shadowColor = '#ec4899';
-  ctx.shadowBlur = 7 * glowScale;
+  // Inner lip contour
+  ctx.beginPath();
   if (
-    drawClosedLoop(
+    traceLoop(
       ctx,
       landmarks,
       LIPS_INNER_LOOP,
-      projection,
+      offsetX,
+      offsetY,
+      drawWidth,
+      drawHeight,
       viewportWidth,
       mirrored,
       true
     )
   ) {
+    ctx.strokeStyle = '#f9a8d4';
+    ctx.globalAlpha = 0.9;
+    ctx.lineWidth = 1.4 * unit;
     ctx.stroke();
   }
 
@@ -366,78 +436,108 @@ function drawBodyPose(
 ): void {
   if (landmarks.length < 33) return;
 
+  const { offsetX, offsetY, drawWidth, drawHeight } = projection;
   const minVisibility = 0.35;
-  const unit = Math.max(0.8, Math.min(1.5, Math.min(viewportWidth, projection.drawHeight) / 680));
+  const unit = Math.max(0.8, Math.min(1.45, Math.min(viewportWidth, drawHeight) / 620));
+  const useGlow = glowScale > 0.15;
+
+  for (let i = 0; i < 33; i++) {
+    const lm = landmarks[i];
+    if (!lm) {
+      poseVis[i] = 0;
+      continue;
+    }
+    poseX[i] = projX(lm.x, offsetX, drawWidth, viewportWidth, mirrored);
+    poseY[i] = offsetY + lm.y * drawHeight;
+    poseVis[i] = lm.visibility ?? 1;
+  }
 
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // Rainbow/gradient skeletal bones
-  for (const conn of POSE_CONNECTIONS) {
-    const a = landmarks[conn.from];
-    const b = landmarks[conn.to];
-    if (!a || !b) continue;
-    const visA = a.visibility ?? 1;
-    const visB = b.visibility ?? 1;
-    if (visA < minVisibility || visB < minVisibility) continue;
+  // Fast solid-color bone segments with soft under-glow (no per-frame createLinearGradient)
+  for (let i = 0; i < POSE_CONNECTIONS.length; i++) {
+    const conn = POSE_CONNECTIONS[i];
+    const vA = poseVis[conn.from];
+    const vB = poseVis[conn.to];
+    if (vA < minVisibility || vB < minVisibility) continue;
 
-    const pA = projectLandmark(a, projection, viewportWidth, mirrored);
-    const pB = projectLandmark(b, projection, viewportWidth, mirrored);
+    const ax = poseX[conn.from];
+    const ay = poseY[conn.from];
+    const bx = poseX[conn.to];
+    const by = poseY[conn.to];
+    const visAlpha = Math.min(0.92, Math.min(vA, vB) + 0.15);
 
-    const grad = ctx.createLinearGradient(pA.x, pA.y, pB.x, pB.y);
-    grad.addColorStop(0, conn.startColor);
-    grad.addColorStop(1, conn.endColor);
-
-    ctx.strokeStyle = grad;
-    ctx.globalAlpha = Math.min(0.92, Math.min(visA, visB) + 0.15);
-    ctx.lineWidth = 3.2 * unit;
-    ctx.shadowColor = conn.startColor;
-    ctx.shadowBlur = 10 * glowScale;
     ctx.beginPath();
-    ctx.moveTo(pA.x, pA.y);
-    ctx.lineTo(pB.x, pB.y);
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(bx, by);
+
+    if (useGlow) {
+      ctx.strokeStyle = conn.startColor;
+      ctx.globalAlpha = 0.22 * glowScale * visAlpha;
+      ctx.lineWidth = 8.4 * unit;
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = conn.startColor;
+    ctx.globalAlpha = visAlpha;
+    ctx.lineWidth = 3.1 * unit;
+    ctx.stroke();
+
+    // Dual-tone mid-to-end highlight overlay for rich rainbow look without gradient allocations
+    ctx.beginPath();
+    ctx.moveTo((ax + bx) * 0.5, (ay + by) * 0.5);
+    ctx.lineTo(bx, by);
+    ctx.strokeStyle = conn.endColor;
     ctx.stroke();
   }
 
-  // Joints — larger glowing rings on major skeletal joints
-  for (const idx of POSE_MAIN_JOINTS) {
-    const lm = landmarks[idx];
-    if (!lm) continue;
-    const vis = lm.visibility ?? 1;
-    if (vis < minVisibility) continue;
+  // Major skeletal joint discs + halos
+  const haloR = 9.2 * unit;
+  const discR = 5.0 * unit;
+  const coreR = 2.0 * unit;
 
-    const p = projectLandmark(lm, projection, viewportWidth, mirrored);
-    const color = POSE_JOINT_COLOR[idx] ?? '#38bdf8';
+  for (let i = 0; i < POSE_JOINT_LIST.length; i++) {
+    const idx = POSE_JOINT_LIST[i];
+    if (poseVis[idx] < minVisibility) continue;
+    const x = poseX[idx];
+    const y = poseY[idx];
+    const color = POSE_JOINT_COLORS[i];
 
-    ctx.globalAlpha = 0.26;
     ctx.fillStyle = color;
-    ctx.shadowColor = color;
-    ctx.shadowBlur = 14 * glowScale;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 9.5 * unit, 0, Math.PI * 2);
-    ctx.fill();
+    if (useGlow) {
+      ctx.globalAlpha = 0.24 * glowScale;
+      ctx.beginPath();
+      ctx.arc(x, y, haloR, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
-    ctx.globalAlpha = 0.98;
-    ctx.fillStyle = color;
-    ctx.shadowColor = color;
-    ctx.shadowBlur = 10 * glowScale;
+    ctx.globalAlpha = 0.96;
     ctx.beginPath();
-    ctx.arc(p.x, p.y, 5.2 * unit, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.shadowBlur = 0;
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, 2.0 * unit, 0, Math.PI * 2);
+    ctx.arc(x, y, discR, 0, Math.PI * 2);
     ctx.fill();
   }
+
+  // Batched white joint cores in a single draw call
+  ctx.fillStyle = '#ffffff';
+  ctx.globalAlpha = 0.95;
+  ctx.beginPath();
+  for (let i = 0; i < POSE_JOINT_LIST.length; i++) {
+    const idx = POSE_JOINT_LIST[i];
+    if (poseVis[idx] < minVisibility) continue;
+    const x = poseX[idx];
+    const y = poseY[idx];
+    ctx.moveTo(x + coreR, y);
+    ctx.arc(x, y, coreR, 0, Math.PI * 2);
+  }
+  ctx.fill();
 
   ctx.restore();
 }
 
 /**
- * Draws all active tracking layers onto the overlay canvas in proper z-order:
+ * Draws active tracking layers in z-order:
  * Body Skeleton -> Face Mesh -> Eyes & Mouth -> Hands (topmost, brightest).
  */
 export function renderHolisticOverlay(options: RenderOptions): void {
@@ -452,9 +552,15 @@ export function renderHolisticOverlay(options: RenderOptions): void {
     mirrored,
     glowScale = 1,
     faceDotStride = 1,
+    drawBody = true,
   } = options;
 
-  if (viewportWidth <= 0 || viewportHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+  if (
+    viewportWidth <= 0 ||
+    viewportHeight <= 0 ||
+    videoWidth <= 0 ||
+    videoHeight <= 0
+  ) {
     return;
   }
 
@@ -466,7 +572,7 @@ export function renderHolisticOverlay(options: RenderOptions): void {
     'cover'
   );
 
-  if (layers.body && result.poseLandmarks.length > 0) {
+  if (drawBody && layers.body && result.poseLandmarks.length > 0) {
     drawBodyPose(
       ctx,
       result.poseLandmarks,
@@ -526,8 +632,7 @@ export function renderHolisticOverlay(options: RenderOptions): void {
 
 /**
  * Captures the current video frame composited WITH the live tracking overlay
- * into a single high-resolution PNG Blob, preserving front-camera mirroring and
- * exact object-fit alignment.
+ * into a single PNG Blob, preserving front-camera mirroring and cover alignment.
  */
 export function captureCompositedSnapshot(params: {
   video: HTMLVideoElement;
@@ -545,7 +650,7 @@ export function captureCompositedSnapshot(params: {
     result,
     layers,
     mirrored,
-    dpr = 2,
+    dpr = 1.5,
   } = params;
 
   const videoWidth = video.videoWidth;
@@ -563,8 +668,6 @@ export function captureCompositedSnapshot(params: {
   if (!ctx) return Promise.resolve(null);
 
   ctx.scale(outScale, outScale);
-
-  // Dark matte backdrop
   ctx.fillStyle = '#05070e';
   ctx.fillRect(0, 0, viewportWidth, viewportHeight);
 
@@ -576,7 +679,6 @@ export function captureCompositedSnapshot(params: {
     'cover'
   );
 
-  // Draw current video frame matching preview mirroring & cover crop
   ctx.save();
   if (mirrored) {
     ctx.translate(viewportWidth, 0);
@@ -595,7 +697,6 @@ export function captureCompositedSnapshot(params: {
   );
   ctx.restore();
 
-  // Render crisp full-detail tracking overlay directly over the frame
   renderHolisticOverlay({
     ctx,
     viewportWidth,
@@ -607,14 +708,12 @@ export function captureCompositedSnapshot(params: {
     mirrored,
     glowScale: 1,
     faceDotStride: 1,
+    drawBody: true,
   });
 
-  // Subtle corner watermark
   ctx.save();
   ctx.font = '600 12px "Outfit", system-ui, sans-serif';
   ctx.fillStyle = 'rgba(241, 245, 249, 0.72)';
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-  ctx.shadowBlur = 6;
   ctx.textAlign = 'right';
   ctx.fillText('VisionTrack AI', viewportWidth - 16, viewportHeight - 14);
   ctx.restore();

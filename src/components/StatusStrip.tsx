@@ -1,46 +1,71 @@
-import { Activity, Hand, PersonStanding, ScanFace } from 'lucide-react';
+import { Activity, Hand, Loader2, PersonStanding, ScanFace } from 'lucide-react';
+import type { PreloadSnapshot } from '../services/holisticEngine';
 import type { EnginePhase, TrackingStatus } from '../types/tracking';
 
 interface StatusStripProps {
   status: TrackingStatus;
   phase: EnginePhase;
+  preload?: PreloadSnapshot;
 }
 
-export function StatusStrip({ status, phase }: StatusStripProps) {
+export function StatusStrip({ status, phase, preload }: StatusStripProps) {
   const isRunning = phase === 'running';
   const handsActive = isRunning && status.handsCount > 0;
   const faceActive = isRunning && status.faceDetected;
   const bodyActive = isRunning && status.bodyDetected;
+  const showPreload = !isRunning && preload && (preload.state === 'loading' || preload.state === 'ready');
 
   return (
     <div
       className="flex flex-wrap items-center justify-center sm:justify-between gap-1.5 sm:gap-2"
       aria-label="Live tracking status"
     >
-      {/* FPS Readout */}
-      <div
-        data-testid="status-fps"
-        className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[11px] sm:text-xs font-medium text-slate-300 whitespace-nowrap"
-      >
-        <Activity
-          className={`w-3.5 h-3.5 ${
-            isRunning ? 'text-cyan-300' : 'text-slate-500'
-          }`}
-          aria-hidden="true"
-        />
-        <span className="font-mono tabular-nums text-white font-semibold">
-          {isRunning && status.fps > 0 ? status.fps : '--'}
-        </span>
-        <span className="text-slate-400">FPS</span>
-        {isRunning && status.delegate && (
-          <>
-            <span className="text-slate-600" aria-hidden="true">
-              ·
-            </span>
-            <span className="text-slate-400 font-mono text-[11px]">
-              {status.delegate}
-            </span>
-          </>
+      {/* FPS Readout + subtle non-blocking tracker preload state */}
+      <div className="flex items-center gap-1.5 sm:gap-2">
+        <div
+          data-testid="status-fps"
+          className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[11px] sm:text-xs font-medium text-slate-300 whitespace-nowrap"
+        >
+          <Activity
+            className={`w-3.5 h-3.5 ${
+              isRunning ? 'text-cyan-300' : 'text-slate-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="font-mono tabular-nums text-white font-semibold">
+            {isRunning && status.fps > 0 ? status.fps : '--'}
+          </span>
+          <span className="text-slate-400">FPS</span>
+          {isRunning && status.delegate && (
+            <>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-slate-400 font-mono text-[11px]">
+                {status.delegate}
+              </span>
+            </>
+          )}
+        </div>
+
+        {showPreload && (
+          <span
+            data-testid="status-preload"
+            className="inline-flex items-center gap-1.5 text-[11px] text-slate-400 whitespace-nowrap px-1"
+          >
+            {preload.state === 'loading' ? (
+              <>
+                <Loader2 className="w-3 h-3 text-cyan-300 animate-spin" aria-hidden="true" />
+                <span className="tabular-nums">
+                  Loading tracker {preload.progress.percent > 0 ? `${preload.progress.percent}%` : '…'}
+                </span>
+              </>
+            ) : (
+              <span className="text-teal-300/90">
+                Tracker ready{preload.fromCache ? ' · cached' : ''}
+              </span>
+            )}
+          </span>
         )}
       </div>
 

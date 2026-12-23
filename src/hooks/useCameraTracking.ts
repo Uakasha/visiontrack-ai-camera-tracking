@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  createHolisticEngine,
+  ensureHolisticEngine,
+  getLoadedEngine,
+  startBackgroundPreload,
+  subscribePreload,
   type HolisticEngine,
+  type PreloadSnapshot,
 } from '../services/holisticEngine';
 import type {
   CameraFacing,
@@ -17,13 +21,15 @@ import {
   classifyCameraError,
   classifyModelError,
 } from '../utils/cameraErrors';
+import {
+  AdaptiveQualityController,
+  HolisticTemporalStabilizer,
+} from '../utils/filters';
 import { captureCompositedSnapshot, renderHolisticOverlay } from '../utils/renderer';
 import {
   FpsMeter,
   countDetectedHands,
-  getDeviceTrackingProfile,
   getOptimalDpr,
-  shouldRunInference,
 } from '../utils/trackingMath';
 
 const EMPTY_RESULT: HolisticFrameResult = {
@@ -49,6 +55,12 @@ function detectMobileViewport(): boolean {
   );
 }
 
+type VideoFrameCallback = (now: number, metadata: { mediaTime: number }) => void;
+type VideoWithRVFC = HTMLVideoElement & {
+  requestVideoFrameCallback?: (callback: VideoFrameCallback) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
 export function useCameraTracking(layers: LayerVisibility) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -57,16 +69,27 @@ export function useCameraTracking(layers: LayerVisibility) {
   const streamRef = useRef<MediaStream | null>(null);
   const engineRef = useRef<HolisticEngine | null>(null);
   const rafRef = useRef<number | null>(null);
+  const rvfcRef = useRef<number | null>(null);
+  const usingRvfcRef = useRef<boolean>(false);
+  const inferenceBusyRef = useRef<boolean>(false);
+  const tabHiddenRef = useRef<boolean>(false);
+
   const layersRef = useRef<LayerVisibility>(layers);
+  const stabilizerRef = useRef<HolisticTemporalStabilizer>(
+    new HolisticTemporalStabilizer(200)
+  );
+  const qualityRef = useRef<AdaptiveQualityController>(
+    new AdaptiveQualityController('high')
+  );
   const lastResultRef = useRef<HolisticFrameResult>(EMPTY_RESULT);
+  const lastPoseHoldRef = useRef<HolisticFrameResult['poseLandmarks']>([]);
+  const frameCounterRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(-1);
-  const lastInferenceMsRef = useRef<number>(0);
   const lastStatusCommitMsRef = useRef<number>(0);
   const fpsMeterRef = useRef<FpsMeter>(new FpsMeter(1000));
   const sessionTokenRef = useRef<number>(0);
   const facingRef = useRef<CameraFacing>('user');
   const mirroredRef = useRef<boolean>(true);
-  const isMobileRef = useRef<boolean>(false);
   const canvasSizeRef = useRef<{ width: number; height: number; dpr: number }>({
     width: 0,
     height: 0,
@@ -80,16 +103,51 @@ export function useCameraTracking(layers: LayerVisibility) {
     stage: 'Preparing tracker',
     percent: 0,
   });
+  const [preload, setPreload] = useState<PreloadSnapshot>({
+    state: 'idle',
+    progress: { stage: 'Preparing tracker', percent: 0 },
+    delegate: null,
+    fromCache: false,
+    error: null,
+  });
   const [status, setStatus] = useState<TrackingStatus>(INITIAL_STATUS);
   const [canSwitchCamera, setCanSwitchCamera] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [flashKey, setFlashKey] = useState<number>(0);
   const [captureFeedback, setCaptureFeedback] = useState<string | null>(null);
 
-  // Keep latest layer toggles synced without restarting the loop
+  // Kick off eager non-blocking background preload immediately on page load
+  useEffect(() => {
+    const unsubscribe = subscribePreload((snap) => {
+      setPreload(snap);
+      if (snap.state === 'loading') {
+        setProgress(snap.progress);
+      }
+      if (snap.state === 'ready') {
+        engineRef.current = getLoadedEngine();
+      }
+    });
+    startBackgroundPreload();
+    return unsubscribe;
+  }, []);
+
+  // Pause inference while the tab is hidden to save battery and GPU/CPU
+  useEffect(() => {
+    const handleVisibility = () => {
+      tabHiddenRef.current = document.hidden;
+      if (!document.hidden) {
+        lastVideoTimeRef.current = -1;
+        fpsMeterRef.current.reset();
+      }
+    };
+    handleVisibility();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
+  // Keep latest layer toggles synced without restarting camera or engine
   useEffect(() => {
     layersRef.current = layers;
-    // Redraw immediately with cached landmarks when paused between video frames
     if (phase === 'running') {
       const canvas = canvasRef.current;
       const video = videoRef.current;
@@ -97,9 +155,9 @@ export function useCameraTracking(layers: LayerVisibility) {
       if (canvas && video && width > 0 && height > 0 && video.videoWidth > 0) {
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          const q = qualityRef.current.getSettings();
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           ctx.clearRect(0, 0, width, height);
-          const profile = getDeviceTrackingProfile(isMobileRef.current);
           renderHolisticOverlay({
             ctx,
             viewportWidth: width,
@@ -109,15 +167,16 @@ export function useCameraTracking(layers: LayerVisibility) {
             result: lastResultRef.current,
             layers,
             mirrored: mirroredRef.current,
-            glowScale: profile.glowScale,
-            faceDotStride: profile.faceDotStride,
+            glowScale: q.glowIntensity,
+            faceDotStride: q.faceDotStride,
+            drawBody: true,
           });
         }
       }
     }
   }, [layers, phase]);
 
-  // Keep canvas resolution synced to container size & devicePixelRatio
+  // Keep canvas resolution synced to container size & capped DPR (max 1.5)
   const syncCanvasSize = useCallback(() => {
     const canvas = canvasRef.current;
     const container = stageRef.current;
@@ -125,9 +184,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     const rect = container.getBoundingClientRect();
     const width = Math.max(1, Math.round(rect.width));
     const height = Math.max(1, Math.round(rect.height));
-    const isMobile = detectMobileViewport();
-    isMobileRef.current = isMobile;
-    const dpr = getOptimalDpr(window.devicePixelRatio || 1, isMobile);
+    const dpr = getOptimalDpr(window.devicePixelRatio || 1, detectMobileViewport());
 
     if (
       canvasSizeRef.current.width !== width ||
@@ -167,13 +224,13 @@ export function useCameraTracking(layers: LayerVisibility) {
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, [syncCanvasSize]);
 
-  // Release every camera track & stop loop cleanly
   const stopStreamTracks = useCallback(() => {
     const stream = streamRef.current;
     if (stream) {
-      for (const track of stream.getTracks()) {
+      const tracks = stream.getTracks();
+      for (let i = 0; i < tracks.length; i++) {
         try {
-          track.stop();
+          tracks[i].stop();
         } catch {
           // Ignore track stop errors
         }
@@ -196,6 +253,17 @@ export function useCameraTracking(layers: LayerVisibility) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
     }
+    const video = videoRef.current as VideoWithRVFC | null;
+    if (rvfcRef.current !== null && video?.cancelVideoFrameCallback) {
+      try {
+        video.cancelVideoFrameCallback(rvfcRef.current);
+      } catch {
+        // Ignore cancel errors
+      }
+    }
+    rvfcRef.current = null;
+    usingRvfcRef.current = false;
+    inferenceBusyRef.current = false;
   }, []);
 
   const clearCanvas = useCallback(() => {
@@ -213,11 +281,14 @@ export function useCameraTracking(layers: LayerVisibility) {
     stopLoop();
     stopStreamTracks();
     clearCanvas();
+    stabilizerRef.current.reset();
     lastResultRef.current = EMPTY_RESULT;
+    lastPoseHoldRef.current = [];
     lastVideoTimeRef.current = -1;
-    lastInferenceMsRef.current = 0;
+    frameCounterRef.current = 0;
     fpsMeterRef.current.reset();
     setError(null);
+    // Keep loaded engine singleton alive for instant restart!
     setStatus((prev) => ({
       ...INITIAL_STATUS,
       delegate: prev.delegate,
@@ -227,11 +298,17 @@ export function useCameraTracking(layers: LayerVisibility) {
 
   const startTrackingLoop = useCallback(() => {
     stopLoop();
+    stabilizerRef.current.reset();
+    qualityRef.current.reset(detectMobileViewport() ? 'balanced' : 'high');
     lastVideoTimeRef.current = -1;
-    lastInferenceMsRef.current = 0;
+    frameCounterRef.current = 0;
+    lastStatusCommitMsRef.current = 0;
     fpsMeterRef.current.reset();
 
-    const loop = () => {
+    const videoEl = videoRef.current as VideoWithRVFC | null;
+    if (!videoEl) return;
+
+    const processFrame = (frameMediaTime: number) => {
       const video = videoRef.current;
       const canvas = canvasRef.current;
       const engine = engineRef.current;
@@ -240,47 +317,46 @@ export function useCameraTracking(layers: LayerVisibility) {
         return;
       }
 
+      if (tabHiddenRef.current || inferenceBusyRef.current) {
+        return;
+      }
+
       const { width, height, dpr } = canvasSizeRef.current;
-      const ready = video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0;
+      if (
+        width <= 0 ||
+        height <= 0 ||
+        video.readyState < 2 ||
+        video.videoWidth <= 0 ||
+        video.videoHeight <= 0
+      ) {
+        return;
+      }
 
-      if (ready && width > 0 && height > 0) {
-        const nowMs = performance.now();
-        const profile = getDeviceTrackingProfile(isMobileRef.current);
+      if (frameMediaTime === lastVideoTimeRef.current) {
+        return;
+      }
+      lastVideoTimeRef.current = frameMediaTime;
+      inferenceBusyRef.current = true;
 
-        if (
-          shouldRunInference({
-            videoCurrentTime: video.currentTime,
-            lastVideoTime: lastVideoTimeRef.current,
-            nowMs,
-            lastInferenceMs: lastInferenceMsRef.current,
-            minIntervalMs: profile.minInferenceIntervalMs,
-          })
-        ) {
-          lastVideoTimeRef.current = video.currentTime;
-          lastInferenceMsRef.current = nowMs;
+      const t0 = performance.now();
+      try {
+        const raw = engine.detectFrame(video, t0);
+        const inferMs = performance.now() - t0;
+        qualityRef.current.recordInference(inferMs);
+        const q = qualityRef.current.getSettings();
 
-          try {
-            // Ensure monotonic timestamp for MediaPipe VIDEO mode
-            const result = engine.detectFrame(video, nowMs);
-            lastResultRef.current = result;
+        const stabilized = stabilizerRef.current.update(raw, t0);
+        frameCounterRef.current += 1;
 
-            const fps = fpsMeterRef.current.tick(nowMs);
-            // Commit React status at ~6Hz max so HUD stays responsive without hurting frame rate
-            if (nowMs - lastStatusCommitMsRef.current >= 160) {
-              lastStatusCommitMsRef.current = nowMs;
-              const handsCount = countDetectedHands(result);
-              setStatus({
-                fps,
-                handsCount,
-                faceDetected: result.faceLandmarks.length >= 400,
-                bodyDetected: result.poseLandmarks.length >= 25,
-                delegate: engine.delegate,
-              });
-            }
-          } catch {
-            // Skip single transient frame error without crashing camera loop
-          }
+        // Under performance tier, reuse previous body pose on alternate frames while
+        // always updating hands + all 21 fingers, eyes, and lips every single frame!
+        if (q.bodyFrameStride > 1 && frameCounterRef.current % q.bodyFrameStride !== 0) {
+          stabilized.poseLandmarks = lastPoseHoldRef.current;
+        } else {
+          lastPoseHoldRef.current = stabilized.poseLandmarks;
         }
+
+        lastResultRef.current = stabilized;
 
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -292,31 +368,66 @@ export function useCameraTracking(layers: LayerVisibility) {
             viewportHeight: height,
             videoWidth: video.videoWidth,
             videoHeight: video.videoHeight,
-            result: lastResultRef.current,
+            result: stabilized,
             layers: layersRef.current,
             mirrored: mirroredRef.current,
-            glowScale: profile.glowScale,
-            faceDotStride: profile.faceDotStride,
+            glowScale: q.glowIntensity,
+            faceDotStride: q.faceDotStride,
+            drawBody: true,
           });
         }
-      }
 
-      rafRef.current = requestAnimationFrame(loop);
+        const fps = fpsMeterRef.current.tick(t0);
+        // Throttle React status updates to ~3 Hz (320ms) to avoid frame jitter
+        if (t0 - lastStatusCommitMsRef.current >= 320) {
+          lastStatusCommitMsRef.current = t0;
+          setStatus({
+            fps,
+            handsCount: countDetectedHands(stabilized),
+            faceDetected: stabilized.faceLandmarks.length >= 400,
+            bodyDetected: stabilized.poseLandmarks.length >= 25,
+            delegate: engine.delegate,
+          });
+        }
+      } catch {
+        // Ignore single transient frame error without disrupting live tracking
+      } finally {
+        inferenceBusyRef.current = false;
+      }
     };
 
-    rafRef.current = requestAnimationFrame(loop);
+    if (typeof videoEl.requestVideoFrameCallback === 'function') {
+      usingRvfcRef.current = true;
+      const onVideoFrame: VideoFrameCallback = (_now, metadata) => {
+        if (!streamRef.current || !usingRvfcRef.current) return;
+        processFrame(metadata.mediaTime);
+        if (streamRef.current && usingRvfcRef.current && videoEl.requestVideoFrameCallback) {
+          rvfcRef.current = videoEl.requestVideoFrameCallback(onVideoFrame);
+        }
+      };
+      rvfcRef.current = videoEl.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      usingRvfcRef.current = false;
+      const onRaf = () => {
+        if (!streamRef.current) return;
+        const v = videoRef.current;
+        if (v) processFrame(v.currentTime);
+        rafRef.current = requestAnimationFrame(onRaf);
+      };
+      rafRef.current = requestAnimationFrame(onRaf);
+    }
   }, [stopLoop]);
 
+  // Efficient capture resolution: ideal 640x480, max 960x720, ideal 30fps
   const requestCameraStream = useCallback(
     async (targetFacing: CameraFacing): Promise<MediaStream> => {
-      const isMobile = detectMobileViewport();
       const constraints: MediaStreamConstraints = {
         audio: false,
         video: {
           facingMode: { ideal: targetFacing },
-          width: { ideal: isMobile ? 960 : 1280 },
-          height: { ideal: isMobile ? 720 : 720 },
-          frameRate: { ideal: 30, max: 60 },
+          width: { ideal: 640, max: 960 },
+          height: { ideal: 480, max: 720 },
+          frameRate: { ideal: 30, max: 30 },
         },
       };
 
@@ -327,7 +438,6 @@ export function useCameraTracking(layers: LayerVisibility) {
           firstErr && typeof firstErr === 'object' && 'name' in firstErr
             ? String((firstErr as { name: unknown }).name)
             : '';
-        // Retry with minimal constraints if exact resolution/facing was overconstrained
         if (errName === 'OverconstrainedError' || errName === 'ConstraintNotSatisfiedError') {
           return navigator.mediaDevices.getUserMedia({
             audio: false,
@@ -353,7 +463,6 @@ export function useCameraTracking(layers: LayerVisibility) {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = devices.filter((d) => d.kind === 'videoinput');
-      // Always leave switch available on mobile devices even if browser reports 1 until toggled
       setCanSwitchCamera(videoInputs.length >= 2 || detectMobileViewport());
     } catch {
       setCanSwitchCamera(true);
@@ -384,9 +493,13 @@ export function useCameraTracking(layers: LayerVisibility) {
       setError(null);
       setPhase('requesting-camera');
 
+      // Run camera permission + MediaPipe singleton initialization IN PARALLEL
+      const enginePromise = ensureHolisticEngine();
+      const cameraPromise = requestCameraStream(targetFacing);
+
       let stream: MediaStream;
       try {
-        stream = await requestCameraStream(targetFacing);
+        stream = await cameraPromise;
       } catch (err) {
         if (sessionTokenRef.current !== token) return;
         setError(classifyCameraError(err));
@@ -415,21 +528,11 @@ export function useCameraTracking(layers: LayerVisibility) {
         return;
       }
 
-      // Load MediaPipe HolisticLandmarker once and reuse across camera switches/restarts
-      if (!engineRef.current) {
+      let engine = getLoadedEngine();
+      if (!engine) {
         setPhase('loading-model');
-        setProgress({ stage: 'Loading vision runtime', percent: 5 });
         try {
-          const engine = await createHolisticEngine((p) => {
-            if (sessionTokenRef.current === token) {
-              setProgress(p);
-            }
-          });
-          if (sessionTokenRef.current !== token) {
-            engine.close();
-            return;
-          }
-          engineRef.current = engine;
+          engine = await enginePromise;
         } catch (err) {
           if (sessionTokenRef.current !== token) return;
           stopStreamTracks();
@@ -439,10 +542,13 @@ export function useCameraTracking(layers: LayerVisibility) {
         }
       }
 
+      if (sessionTokenRef.current !== token) return;
+
+      engineRef.current = engine;
       syncCanvasSize();
       setStatus({
         ...INITIAL_STATUS,
-        delegate: engineRef.current.delegate,
+        delegate: engine.delegate,
       });
       setPhase('running');
       startTrackingLoop();
@@ -460,7 +566,8 @@ export function useCameraTracking(layers: LayerVisibility) {
   );
 
   const switchCamera = useCallback(async () => {
-    const nextFacing: CameraFacing = facingRef.current === 'user' ? 'environment' : 'user';
+    const nextFacing: CameraFacing =
+      facingRef.current === 'user' ? 'environment' : 'user';
     if (phase !== 'running') {
       facingRef.current = nextFacing;
       mirroredRef.current = nextFacing === 'user';
@@ -472,7 +579,9 @@ export function useCameraTracking(layers: LayerVisibility) {
     sessionTokenRef.current = token;
     stopLoop();
     stopStreamTracks();
+    stabilizerRef.current.reset();
     lastResultRef.current = EMPTY_RESULT;
+    lastPoseHoldRef.current = [];
     lastVideoTimeRef.current = -1;
     clearCanvas();
 
@@ -491,7 +600,6 @@ export function useCameraTracking(layers: LayerVisibility) {
       startTrackingLoop();
     } catch (err) {
       if (sessionTokenRef.current !== token) return;
-      // Fallback error state if requested camera isn't available
       setError(classifyCameraError(err));
       setPhase('error');
     }
@@ -526,10 +634,7 @@ export function useCameraTracking(layers: LayerVisibility) {
 
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const stamp = new Date()
-      .toISOString()
-      .replace(/[:.]/g, '-')
-      .slice(0, 19);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     a.href = url;
     a.download = `visiontrack-${stamp}.png`;
     document.body.appendChild(a);
@@ -553,20 +658,16 @@ export function useCameraTracking(layers: LayerVisibility) {
         await el.requestFullscreen();
       }
     } catch {
-      // Ignore fullscreen rejection in restricted iframes/browsers
+      // Ignore fullscreen rejection in restricted frames
     }
   }, []);
 
-  // Full cleanup on unmount
+  // Tear down camera stream & loop on unmount, preserving warm singleton across re-mounts
   useEffect(() => {
     return () => {
       sessionTokenRef.current += 1;
       stopLoop();
       stopStreamTracks();
-      if (engineRef.current) {
-        engineRef.current.close();
-        engineRef.current = null;
-      }
     };
   }, [stopLoop, stopStreamTracks]);
 
@@ -583,6 +684,7 @@ export function useCameraTracking(layers: LayerVisibility) {
     isMirrored,
     error,
     progress,
+    preload,
     status,
     canSwitchCamera,
     isFullscreen,

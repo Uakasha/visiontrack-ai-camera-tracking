@@ -240,17 +240,17 @@ export class FpsMeter {
 }
 
 /**
- * Clamps devicePixelRatio so high-DPI mobile screens remain razor-sharp
- * without starving the GPU/CPU canvas compositor.
+ * Clamps devicePixelRatio at 1.5 so high-DPI screens stay razor-sharp
+ * without starving the canvas compositor during live 30+ FPS tracking.
  */
-export function getOptimalDpr(rawDpr: number, isMobile: boolean): number {
+export function getOptimalDpr(rawDpr: number, _isMobile?: boolean): number {
   const safeDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
-  return Math.min(safeDpr, isMobile ? 2 : 2);
+  return Math.min(safeDpr, 1.5);
 }
 
 /**
- * Computes responsive mobile/desktop canvas draw scale and minimum inference
- * interval so tracking stays responsive on phones (~30+ FPS).
+ * Computes responsive baseline canvas draw profile before adaptive EMA feedback
+ * adjusts quality dynamically.
  */
 export function getDeviceTrackingProfile(isMobile: boolean): {
   minInferenceIntervalMs: number;
@@ -258,6 +258,6 @@ export function getDeviceTrackingProfile(isMobile: boolean): {
   faceDotStride: number;
 } {
   return isMobile
-    ? { minInferenceIntervalMs: 30, glowScale: 0.75, faceDotStride: 2 }
-    : { minInferenceIntervalMs: 12, glowScale: 1, faceDotStride: 1 };
+    ? { minInferenceIntervalMs: 28, glowScale: 0.72, faceDotStride: 2 }
+    : { minInferenceIntervalMs: 0, glowScale: 1, faceDotStride: 1 };
 }

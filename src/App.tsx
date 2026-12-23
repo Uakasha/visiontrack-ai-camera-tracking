@@ -28,6 +28,7 @@ export default function App() {
     isMirrored,
     error,
     progress,
+    preload,
     status,
     canSwitchCamera,
     isFullscreen,
@@ -94,7 +95,7 @@ export default function App() {
           aria-label="Camera controls and tracking layers"
           className="glass-panel rounded-[22px] sm:rounded-[24px] p-3.5 sm:p-4 flex flex-col gap-3"
         >
-          <StatusStrip status={status} phase={phase} />
+          <StatusStrip status={status} phase={phase} preload={preload} />
 
           <div className="h-px bg-white/[0.06]" aria-hidden="true" />
 

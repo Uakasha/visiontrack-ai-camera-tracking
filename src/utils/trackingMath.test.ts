@@ -134,9 +134,10 @@ test('FpsMeter computes steady FPS across rolling window and resets cleanly', ()
   assert.equal(meter.tick(2000), 0);
 });
 
-test('getOptimalDpr clamps DPR cleanly', () => {
-  assert.equal(getOptimalDpr(3, true), 2);
+test('getOptimalDpr clamps DPR cleanly at 1.5', () => {
+  assert.equal(getOptimalDpr(3, true), 1.5);
   assert.equal(getOptimalDpr(1.5, false), 1.5);
+  assert.equal(getOptimalDpr(1.25, false), 1.25);
   assert.equal(getOptimalDpr(0, false), 1);
   assert.equal(getDeviceTrackingProfile(true).minInferenceIntervalMs >= 25, true);
 });
