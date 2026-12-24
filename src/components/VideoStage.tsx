@@ -70,11 +70,7 @@ export function VideoStage({
       ref={stageRef}
       data-testid="video-stage"
       data-phase={phase}
-      className={`relative w-full mx-auto rounded-[24px] sm:rounded-[28px] overflow-hidden glass-panel border border-white/[0.1] bg-[#060913] shadow-[0_32px_90px_-30px_rgba(0,0,0,0.92)] select-none transition-[aspect-ratio,max-height] duration-300 ${
-        isActive || isLoading
-          ? 'aspect-[4/5] sm:aspect-[4/3] lg:aspect-video max-h-[60vh] lg:max-h-[56vh]'
-          : 'aspect-[4/3] lg:aspect-video max-h-[42vh] sm:max-h-[50vh] lg:max-h-[54vh]'
-      }`}
+      className="relative flex-1 min-h-[220px] sm:min-h-[300px] w-full mx-auto rounded-[22px] sm:rounded-[28px] overflow-hidden glass-panel border border-white/[0.1] bg-[#060913] shadow-[0_32px_90px_-30px_rgba(0,0,0,0.92)] select-none"
     >
       {/* Live Camera Video Element (cross-fades smoothly from skeleton shimmer) */}
       <video

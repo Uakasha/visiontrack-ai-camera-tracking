@@ -1,16 +1,16 @@
-const APP_CACHE_VERSION = 'visiontrack-app-v2';
+const APP_CACHE_VERSION = 'visiontrack-app-v3';
 const MODEL_CACHE_VERSION = 'visiontrack-mediapipe-v1';
 const ACTIVE_CACHES = new Set([APP_CACHE_VERSION, MODEL_CACHE_VERSION]);
 
 const APP_SHELL_ASSETS = [
-  './',
-  './index.html',
-  './manifest.webmanifest',
-  './icon.svg',
-  './pwa-192x192.png',
-  './pwa-512x512.png',
-  './pwa-maskable-512x512.png',
-  './apple-touch-icon.png',
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/pwa-192x192.png',
+  '/pwa-512x512.png',
+  '/pwa-maskable-512x512.png',
+  '/apple-touch-icon.png',
 ];
 
 function isMediaPipeAsset(url) {
@@ -87,11 +87,11 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            caches.open(APP_CACHE_VERSION).then((cache) => cache.put('./index.html', copy));
+            caches.open(APP_CACHE_VERSION).then((cache) => cache.put('/index.html', copy));
           }
           return response;
         })
-        .catch(() => caches.match('./index.html').then((cached) => cached || caches.match('./')))
+        .catch(() => caches.match('/index.html').then((cached) => cached || caches.match('/')))
     );
     return;
   }

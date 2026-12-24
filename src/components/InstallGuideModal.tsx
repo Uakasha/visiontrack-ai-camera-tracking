@@ -46,7 +46,7 @@ export function InstallGuideModal({
 
         <div className="flex items-center gap-3 mb-4 pr-10">
           <img
-            src="./icon.svg"
+            src="/icon.svg"
             alt="VisionTrack AI icon"
             width={44}
             height={44}

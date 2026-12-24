@@ -1,24 +1,46 @@
 import { Lock } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ControlBar } from './components/ControlBar';
 import { Header } from './components/Header';
-import { LayerToggles } from './components/LayerToggles';
+import { HelpPage } from './components/HelpPage';
 import { OfflineBanner } from './components/OfflineBanner';
+import { RouteNav } from './components/RouteNav';
+import { SettingsPage } from './components/SettingsPage';
 import { StatusStrip } from './components/StatusStrip';
 import { ToastStack } from './components/ToastStack';
 import { VideoStage } from './components/VideoStage';
+import { useAppRoute } from './hooks/useAppRoute';
 import { useCameraTracking } from './hooks/useCameraTracking';
 import type { LayerVisibility } from './types/tracking';
-
-const INITIAL_LAYERS: LayerVisibility = {
-  hands: true,
-  face: true,
-  eyesMouth: true,
-  body: true,
-};
+import {
+  DEFAULT_LAYERS,
+  LAYERS_STORAGE_KEY,
+  countEnabledLayers,
+  loadPersistedLayers,
+} from './utils/router';
 
 export default function App() {
-  const [layers, setLayers] = useState<LayerVisibility>(INITIAL_LAYERS);
+  const { route, navigate } = useAppRoute();
+
+  const [layers, setLayers] = useState<LayerVisibility>(() => {
+    if (typeof window === 'undefined') return { ...DEFAULT_LAYERS };
+    try {
+      return loadPersistedLayers(
+        window.localStorage.getItem(LAYERS_STORAGE_KEY),
+        DEFAULT_LAYERS
+      );
+    } catch {
+      return { ...DEFAULT_LAYERS };
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAYERS_STORAGE_KEY, JSON.stringify(layers));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }, [layers]);
 
   const {
     videoRef,
@@ -51,8 +73,15 @@ export default function App() {
     }));
   }, []);
 
+  const handleResetLayers = useCallback(() => {
+    setLayers({ ...DEFAULT_LAYERS });
+  }, []);
+
+  const isCameraRoute = route === 'camera';
+  const enabledCount = countEnabledLayers(layers);
+
   return (
-    <div className="relative min-h-[100dvh] w-full flex flex-col bg-[#05070e] text-slate-100 overflow-x-clip">
+    <div className="relative h-[100dvh] w-full flex flex-col bg-[#05070e] text-slate-100 overflow-hidden">
       {/* Subtle Animated Aurora Backdrop */}
       <div
         aria-hidden="true"
@@ -74,64 +103,106 @@ export default function App() {
         />
       </div>
 
-      {/* Header */}
-      <Header />
+      {/* Header (with desktop sliding-pill RouteNav) */}
+      <Header route={route} onNavigate={navigate} />
 
       {/* Stacked Notifications */}
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
 
-      {/* Main Camera Tracking Workspace */}
-      <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto safe-px flex flex-col justify-center gap-3 sm:gap-4 py-1.5 sm:py-2">
-        <VideoStage
-          stageRef={stageRef}
-          videoRef={videoRef}
-          canvasRef={canvasRef}
-          phase={phase}
-          isMirrored={isMirrored}
-          error={error}
-          progress={progress}
-          flashKey={flashKey}
-          onStartCamera={() => void startCamera()}
-        />
-
-        {/* Controls & Status Glass Dock */}
-        <section
-          aria-label="Camera controls and tracking layers"
-          className="glass-panel rounded-[22px] sm:rounded-[24px] p-3.5 sm:p-4 flex flex-col gap-3"
+      {/* Route Viewport */}
+      <main className="relative z-10 flex-1 min-h-0 w-full max-w-6xl mx-auto safe-px flex flex-col py-1.5 sm:py-2 overflow-hidden">
+        {/* Camera Route: kept mounted when hidden so switching to /settings or /help
+            NEVER stops/restarts the live camera stream or MediaPipe tracker */}
+        <div
+          aria-hidden={!isCameraRoute}
+          className={
+            isCameraRoute
+              ? 'flex-1 min-h-0 w-full flex flex-col gap-2 sm:gap-3'
+              : 'fixed inset-0 opacity-0 invisible pointer-events-none -z-10 flex flex-col gap-2 sm:gap-3'
+          }
         >
-          <StatusStrip status={status} phase={phase} preload={preload} />
-
-          <div className="h-px bg-white/[0.06]" aria-hidden="true" />
-
-          <ControlBar
+          <VideoStage
+            stageRef={stageRef}
+            videoRef={videoRef}
+            canvasRef={canvasRef}
             phase={phase}
-            facing={facing}
-            preload={preload}
-            canSwitchCamera={canSwitchCamera}
-            isFullscreen={isFullscreen}
-            fullscreenSupported={fullscreenSupported}
-            onStart={() => void startCamera()}
-            onStop={stopCamera}
-            onSwitchCamera={() => void switchCamera()}
-            onScreenshot={() => void takeScreenshot()}
-            onToggleFullscreen={() => void toggleFullscreen()}
+            isMirrored={isMirrored}
+            error={error}
+            progress={progress}
+            flashKey={flashKey}
+            onStartCamera={() => void startCamera()}
           />
 
-          <div className="h-px bg-white/[0.06]" aria-hidden="true" />
+          {/* Compact Camera Controls & Status Glass Dock */}
+          <section
+            aria-label="Camera controls and status"
+            className="shrink-0 glass-panel rounded-[20px] sm:rounded-[24px] p-2.5 sm:p-3.5 flex flex-col gap-2 sm:gap-2.5"
+          >
+            <StatusStrip status={status} phase={phase} preload={preload} />
 
-          <LayerToggles layers={layers} onToggle={handleToggleLayer} />
-        </section>
+            <div className="h-px bg-white/[0.06]" aria-hidden="true" />
+
+            <ControlBar
+              phase={phase}
+              facing={facing}
+              preload={preload}
+              canSwitchCamera={canSwitchCamera}
+              isFullscreen={isFullscreen}
+              fullscreenSupported={fullscreenSupported}
+              onStart={() => void startCamera()}
+              onStop={stopCamera}
+              onSwitchCamera={() => void switchCamera()}
+              onScreenshot={() => void takeScreenshot()}
+              onToggleFullscreen={() => void toggleFullscreen()}
+            />
+          </section>
+        </div>
+
+        {/* Settings Route */}
+        {route === 'settings' && (
+          <SettingsPage
+            layers={layers}
+            phase={phase}
+            onToggleLayer={handleToggleLayer}
+            onResetLayers={handleResetLayers}
+            onBackToCamera={() => navigate('camera')}
+          />
+        )}
+
+        {/* Help / How It Works Route */}
+        {route === 'help' && (
+          <HelpPage
+            phase={phase}
+            onBackToCamera={() => navigate('camera')}
+          />
+        )}
       </main>
 
-      {/* Privacy Footer */}
-      <footer className="relative z-10 w-full max-w-6xl mx-auto safe-px safe-pb pt-2 text-center">
-        <p className="inline-flex items-center justify-center gap-1.5 text-xs text-slate-400">
-          <Lock className="w-3.5 h-3.5 text-teal-400/80 shrink-0" aria-hidden="true" />
-          <span>
-            All processing runs on-device in your browser. No video or data ever leaves your device.
-          </span>
+      {/* Subtle Single-Line Desktop Privacy Footer */}
+      <footer className="hidden sm:flex relative z-10 shrink-0 w-full max-w-6xl mx-auto safe-px pb-2.5 pt-1 items-center justify-between gap-4 text-[11px] text-slate-400">
+        <p className="inline-flex items-center gap-1.5">
+          <Lock className="w-3 h-3 text-teal-400/80 shrink-0" aria-hidden="true" />
+          <span>On-device browser processing — no video or data leaves your device.</span>
         </p>
+        {isCameraRoute && (
+          <a
+            href="/settings"
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                return;
+              }
+              e.preventDefault();
+              navigate('settings');
+            }}
+            className="text-slate-400 hover:text-cyan-200 transition-colors whitespace-nowrap font-mono tabular-nums"
+          >
+            {enabledCount}/4 layers active · Settings
+          </a>
+        )}
       </footer>
+
+      {/* Mobile Bottom Navigation Bar (sliding pill) */}
+      <RouteNav route={route} onNavigate={navigate} variant="mobile-bar" />
 
       <OfflineBanner />
     </div>
