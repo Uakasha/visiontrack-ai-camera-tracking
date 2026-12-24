@@ -23,6 +23,8 @@ export interface LayerVisibility {
 export interface TrackingStatus {
   fps: number;
   handsCount: 0 | 1 | 2;
+  fingersCount: number;
+  landmarksCount: number;
   faceDetected: boolean;
   bodyDetected: boolean;
   delegate: 'GPU' | 'CPU' | null;
@@ -56,4 +58,14 @@ export interface TrackingError {
 export interface ModelLoadProgress {
   stage: string;
   percent: number;
+}
+
+export type ToastTone = 'ready' | 'info' | 'success' | 'error';
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  detail?: string;
+  tone: ToastTone;
+  withCheckmark?: boolean;
 }

@@ -6,12 +6,13 @@ import {
   ShieldAlert,
   WifiOff,
 } from 'lucide-react';
-import type { RefObject } from 'react';
+import { useEffect, useState, type RefObject } from 'react';
 import type {
   EnginePhase,
   ModelLoadProgress,
   TrackingError,
 } from '../types/tracking';
+import { ScrambleText } from './MicroInteractions';
 
 interface VideoStageProps {
   stageRef: RefObject<HTMLDivElement | null>;
@@ -22,7 +23,6 @@ interface VideoStageProps {
   error: TrackingError | null;
   progress: ModelLoadProgress;
   flashKey: number;
-  captureFeedback: string | null;
   onStartCamera: () => void;
 }
 
@@ -35,13 +35,24 @@ export function VideoStage({
   error,
   progress,
   flashKey,
-  captureFeedback,
   onStartCamera,
 }: VideoStageProps) {
   const isActive = phase === 'running';
   const isError = phase === 'error' && error !== null;
   const isLoading = phase === 'loading-model' || phase === 'requesting-camera';
   const isIdle = phase === 'idle';
+
+  const [videoPainted, setVideoPainted] = useState(false);
+
+  useEffect(() => {
+    if (phase !== 'running') {
+      setVideoPainted(false);
+    } else if (videoRef.current && videoRef.current.readyState >= 2) {
+      setVideoPainted(true);
+    }
+  }, [phase, videoRef]);
+
+  const showShimmer = isIdle || isLoading || (isActive && !videoPainted);
 
   const errorIcon = (() => {
     if (!error) return <CameraOff className="w-7 h-7 text-rose-300" />;
@@ -65,15 +76,19 @@ export function VideoStage({
           : 'aspect-[4/3] lg:aspect-video max-h-[42vh] sm:max-h-[50vh] lg:max-h-[54vh]'
       }`}
     >
-      {/* Live Camera Video Element */}
+      {/* Live Camera Video Element (cross-fades smoothly from skeleton shimmer) */}
       <video
         ref={videoRef}
         autoPlay
         muted
         playsInline
         data-testid="camera-video"
+        onLoadedData={() => setVideoPainted(true)}
+        onPlaying={() => setVideoPainted(true)}
         className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-300 ${
-          isActive || phase === 'loading-model' ? 'opacity-100' : 'opacity-0'
+          (isActive && videoPainted) || phase === 'loading-model'
+            ? 'opacity-100'
+            : 'opacity-0'
         } ${isMirrored ? '-scale-x-100' : ''}`}
       />
 
@@ -83,9 +98,25 @@ export function VideoStage({
         data-testid="tracking-canvas"
         aria-label="Live landmark tracking overlay"
         className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-300 ${
-          isActive ? 'opacity-100' : 'opacity-0'
+          isActive && videoPainted ? 'opacity-100' : 'opacity-0'
         }`}
       />
+
+      {/* Skeleton Viewport Shimmer (hands off smoothly to painted live feed) */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 overflow-hidden transition-opacity duration-300 ${
+          showShimmer && !isError ? 'opacity-100' : 'opacity-0'
+        }`}
+      >
+        <div
+          className="skeleton-shimmer absolute inset-y-0 -inset-x-1/2"
+          style={{
+            background:
+              'linear-gradient(105deg, transparent 32%, rgba(56, 189, 248, 0.08) 48%, rgba(168, 85, 247, 0.07) 54%, transparent 70%)',
+          }}
+        />
+      </div>
 
       {/* Subtle corner reticle brackets */}
       <div
@@ -177,7 +208,10 @@ export function VideoStage({
               className="text-lg sm:text-3xl font-semibold tracking-tight text-white max-w-md"
               style={{ fontFamily: 'var(--font-display)', textWrap: 'balance' }}
             >
-              Real-time holistic camera tracking
+              <ScrambleText
+                text="Real-time holistic camera tracking"
+                active={isIdle}
+              />
             </h1>
             <p
               className="mt-1.5 sm:mt-2 text-xs sm:text-[15px] text-slate-300 max-w-md leading-relaxed"
@@ -282,17 +316,6 @@ export function VideoStage({
           aria-hidden="true"
           className="shutter-flash pointer-events-none absolute inset-0 bg-white"
         />
-      )}
-
-      {/* Transient Capture Confirmation Toast */}
-      {captureFeedback && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-slate-950/85 border border-cyan-300/35 text-xs font-medium text-cyan-100 backdrop-blur-md shadow-lg whitespace-nowrap"
-        >
-          {captureFeedback}
-        </div>
       )}
     </div>
   );

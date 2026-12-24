@@ -1,5 +1,5 @@
 import { Eye, Hand, PersonStanding, ScanFace } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { LayerVisibility } from '../types/tracking';
 
 interface LayerTogglesProps {
@@ -50,6 +50,45 @@ const LAYER_CONFIG: ReadonlyArray<{
 ];
 
 export function LayerToggles({ layers, onToggle }: LayerTogglesProps) {
+  const [squashing, setSquashing] = useState<Partial<Record<keyof LayerVisibility, boolean>>>({});
+  const timersRef = useRef<Partial<Record<keyof LayerVisibility, number>>>({});
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of Object.values(timers)) {
+        if (typeof timer === 'number') window.clearTimeout(timer);
+      }
+    };
+  }, []);
+
+  const clearSquash = useCallback((key: keyof LayerVisibility) => {
+    const existing = timersRef.current[key];
+    if (typeof existing === 'number') {
+      window.clearTimeout(existing);
+      delete timersRef.current[key];
+    }
+    setSquashing((prev) => (prev[key] ? { ...prev, [key]: false } : prev));
+  }, []);
+
+  const handleToggle = useCallback(
+    (key: keyof LayerVisibility) => {
+      onToggle(key);
+      const existing = timersRef.current[key];
+      if (typeof existing === 'number') {
+        window.clearTimeout(existing);
+      }
+      setSquashing((prev) => ({ ...prev, [key]: false }));
+      requestAnimationFrame(() => {
+        setSquashing((prev) => ({ ...prev, [key]: true }));
+        timersRef.current[key] = window.setTimeout(() => {
+          clearSquash(key);
+        }, 250);
+      });
+    },
+    [clearSquash, onToggle]
+  );
+
   return (
     <div
       className="grid grid-cols-2 sm:grid-cols-4 gap-2"
@@ -58,13 +97,17 @@ export function LayerToggles({ layers, onToggle }: LayerTogglesProps) {
     >
       {LAYER_CONFIG.map((item) => {
         const active = layers[item.key];
+        const isSquashing = Boolean(squashing[item.key]);
         return (
           <button
             key={item.key}
             type="button"
             aria-pressed={active}
-            onClick={() => onToggle(item.key)}
-            className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-medium transition-all duration-200 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 active:scale-[0.98] ${
+            onClick={() => handleToggle(item.key)}
+            onAnimationEnd={() => clearSquash(item.key)}
+            className={`inline-flex items-center justify-center gap-2 min-h-[44px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-medium transition-[background-color,border-color,color,opacity] duration-200 whitespace-nowrap cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/70 active:scale-[0.97] ${
+              isSquashing ? 'toggle-squash' : ''
+            } ${
               active
                 ? item.activeClass
                 : 'bg-white/[0.02] border-white/[0.07] text-slate-400 hover:bg-white/[0.06] hover:text-slate-200'

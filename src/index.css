@@ -129,6 +129,76 @@
   animation: shutterFlash 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes toggleSquash {
+  0% {
+    transform: scale3d(1, 1, 1);
+  }
+  32% {
+    transform: scale3d(0.93, 1.07, 1);
+  }
+  68% {
+    transform: scale3d(1.03, 0.97, 1);
+  }
+  100% {
+    transform: scale3d(1, 1, 1);
+  }
+}
+
+@keyframes skeletonShimmer {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+@keyframes checkmarkStroke {
+  0% {
+    stroke-dashoffset: 24;
+    opacity: 0.35;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes toastEnter {
+  0% {
+    transform: translate3d(0, -10px, 0) scale(0.96);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+}
+
+.toggle-squash {
+  animation: toggleSquash 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.skeleton-shimmer {
+  animation: skeletonShimmer 2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.checkmark-stroke {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  animation: checkmarkStroke 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.toast-enter {
+  animation: toastEnter 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.odometer-digit-track {
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
 /* Glass panel surface */
 .glass-panel {
   background: linear-gradient(
@@ -148,7 +218,15 @@
   .aurora-blob-a,
   .aurora-blob-b,
   .scan-beam,
-  .reticle-spin {
+  .reticle-spin,
+  .toggle-squash,
+  .skeleton-shimmer,
+  .checkmark-stroke,
+  .toast-enter {
     animation: none !important;
+  }
+
+  .odometer-digit-track {
+    transition: none !important;
   }
 }

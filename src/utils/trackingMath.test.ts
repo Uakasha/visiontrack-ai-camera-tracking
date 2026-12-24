@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   FpsMeter,
   computeVideoProjection,
+  countActiveLandmarks,
   countDetectedHands,
+  countExtendedFingers,
   extractFirstLandmarkList,
   getDeviceTrackingProfile,
   getOptimalDpr,
@@ -149,4 +151,53 @@ test('checkCameraEnvironment and classifyCameraError identify key error cases', 
   assert.equal(classifyCameraError({ name: 'NotAllowedError' }).kind, 'permission-denied');
   assert.equal(classifyCameraError({ name: 'NotFoundError' }).kind, 'no-camera');
   assert.equal(classifyCameraError({ name: 'NotReadableError' }).kind, 'camera-in-use');
+});
+
+test('countActiveLandmarks and countExtendedFingers count landmarks and open vs closed fingers', () => {
+  const openHand = [
+    { x: 0.5, y: 0.8 }, // 0 wrist
+    { x: 0.44, y: 0.74 }, // 1
+    { x: 0.4, y: 0.68 }, // 2
+    { x: 0.36, y: 0.64 }, // 3 thumb IP
+    { x: 0.31, y: 0.6 }, // 4 thumb tip (extended away from pinky/index)
+    { x: 0.45, y: 0.6 }, // 5 index MCP
+    { x: 0.45, y: 0.5 }, // 6 index PIP
+    { x: 0.45, y: 0.43 }, // 7
+    { x: 0.45, y: 0.36 }, // 8 index tip
+    { x: 0.5, y: 0.59 }, // 9 middle MCP
+    { x: 0.5, y: 0.48 }, // 10 middle PIP
+    { x: 0.5, y: 0.4 }, // 11
+    { x: 0.5, y: 0.33 }, // 12 middle tip
+    { x: 0.55, y: 0.6 }, // 13 ring MCP
+    { x: 0.55, y: 0.5 }, // 14 ring PIP
+    { x: 0.55, y: 0.43 }, // 15
+    { x: 0.55, y: 0.36 }, // 16 ring tip
+    { x: 0.6, y: 0.63 }, // 17 pinky MCP
+    { x: 0.61, y: 0.54 }, // 18 pinky PIP
+    { x: 0.62, y: 0.48 }, // 19
+    { x: 0.63, y: 0.42 }, // 20 pinky tip
+  ];
+
+  const fistHand = openHand.map((pt, idx) => {
+    if (idx === 4) return { x: 0.52, y: 0.63 }; // thumb tucked across palm
+    if (idx === 8 || idx === 12 || idx === 16 || idx === 20) {
+      return { x: pt.x, y: 0.72 }; // fingertips curled toward wrist
+    }
+    return pt;
+  });
+
+  const frame = {
+    faceLandmarks: Array.from({ length: 478 }, () => ({ x: 0.5, y: 0.3 })),
+    poseLandmarks: Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5 })),
+    leftHandLandmarks: openHand,
+    rightHandLandmarks: fistHand,
+  };
+
+  assert.equal(countExtendedFingers(frame), 5);
+  assert.equal(countExtendedFingers({ ...frame, rightHandLandmarks: openHand }), 10);
+  assert.equal(countActiveLandmarks(frame), 478 + 33 + 21 + 21);
+  assert.equal(
+    countActiveLandmarks(frame, { hands: true, face: false, eyesMouth: false, body: false }),
+    42
+  );
 });

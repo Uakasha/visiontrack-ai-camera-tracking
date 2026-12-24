@@ -5,6 +5,7 @@ import { Header } from './components/Header';
 import { LayerToggles } from './components/LayerToggles';
 import { OfflineBanner } from './components/OfflineBanner';
 import { StatusStrip } from './components/StatusStrip';
+import { ToastStack } from './components/ToastStack';
 import { VideoStage } from './components/VideoStage';
 import { useCameraTracking } from './hooks/useCameraTracking';
 import type { LayerVisibility } from './types/tracking';
@@ -34,7 +35,8 @@ export default function App() {
     isFullscreen,
     fullscreenSupported,
     flashKey,
-    captureFeedback,
+    toasts,
+    dismissToast,
     startCamera,
     stopCamera,
     switchCamera,
@@ -75,6 +77,9 @@ export default function App() {
       {/* Header */}
       <Header />
 
+      {/* Stacked Notifications */}
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+
       {/* Main Camera Tracking Workspace */}
       <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto safe-px flex flex-col justify-center gap-3 sm:gap-4 py-1.5 sm:py-2">
         <VideoStage
@@ -86,7 +91,6 @@ export default function App() {
           error={error}
           progress={progress}
           flashKey={flashKey}
-          captureFeedback={captureFeedback}
           onStartCamera={() => void startCamera()}
         />
 
@@ -102,6 +106,7 @@ export default function App() {
           <ControlBar
             phase={phase}
             facing={facing}
+            preload={preload}
             canSwitchCamera={canSwitchCamera}
             isFullscreen={isFullscreen}
             fullscreenSupported={fullscreenSupported}

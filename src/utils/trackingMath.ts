@@ -1,4 +1,8 @@
-import type { HolisticFrameResult, NormalizedLandmark } from '../types/tracking';
+import type {
+  HolisticFrameResult,
+  LayerVisibility,
+  NormalizedLandmark,
+} from '../types/tracking';
 
 export interface VideoProjection {
   /** Drawn width of the video inside the viewport (CSS px) */
@@ -191,6 +195,80 @@ export function countDetectedHands(result: HolisticFrameResult): 0 | 1 | 2 {
   const left = result.leftHandLandmarks.length >= 21 ? 1 : 0;
   const right = result.rightHandLandmarks.length >= 21 ? 1 : 0;
   return (left + right) as 0 | 1 | 2;
+}
+
+function sqDist2d(a: NormalizedLandmark, b: NormalizedLandmark): number {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return dx * dx + dy * dy;
+}
+
+/**
+ * Counts extended fingers (0..5) on a single 21-landmark hand using
+ * rotation-invariant wrist/MCP distance ratios.
+ */
+export function countHandExtendedFingers(hand: NormalizedLandmark[]): number {
+  if (hand.length < 21) return 0;
+  const wrist = hand[0];
+  let count = 0;
+
+  // Index, middle, ring, pinky: compare squared wrist-to-tip vs wrist-to-PIP
+  const fingerPairs: readonly [number, number][] = [
+    [8, 6],
+    [12, 10],
+    [16, 14],
+    [20, 18],
+  ];
+  for (let i = 0; i < fingerPairs.length; i++) {
+    const [tipIdx, pipIdx] = fingerPairs[i];
+    if (sqDist2d(wrist, hand[tipIdx]) > sqDist2d(wrist, hand[pipIdx]) * 1.24) {
+      count += 1;
+    }
+  }
+
+  // Thumb: compare distance from pinky MCP (17) to tip (4) vs IP (3), plus clearance from index MCP (5)
+  const pinkyMcp = hand[17];
+  const indexMcp = hand[5];
+  const middleMcp = hand[9];
+  const palmScaleSq = Math.max(1e-6, sqDist2d(indexMcp, middleMcp));
+  if (
+    sqDist2d(pinkyMcp, hand[4]) > sqDist2d(pinkyMcp, hand[3]) * 1.2 &&
+    sqDist2d(indexMcp, hand[4]) > palmScaleSq * 0.72
+  ) {
+    count += 1;
+  }
+
+  return count;
+}
+
+/**
+ * Counts total extended fingers across both detected hands (0..10).
+ */
+export function countExtendedFingers(result: HolisticFrameResult): number {
+  return (
+    countHandExtendedFingers(result.leftHandLandmarks) +
+    countHandExtendedFingers(result.rightHandLandmarks)
+  );
+}
+
+/**
+ * Counts total actively tracked landmarks across visible layers.
+ */
+export function countActiveLandmarks(
+  result: HolisticFrameResult,
+  layers?: LayerVisibility
+): number {
+  let total = 0;
+  if (!layers || layers.face || layers.eyesMouth) {
+    total += result.faceLandmarks.length;
+  }
+  if (!layers || layers.hands) {
+    total += result.leftHandLandmarks.length + result.rightHandLandmarks.length;
+  }
+  if (!layers || layers.body) {
+    total += result.poseLandmarks.length;
+  }
+  return total;
 }
 
 /**

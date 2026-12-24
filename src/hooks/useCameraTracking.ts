@@ -13,6 +13,7 @@ import type {
   HolisticFrameResult,
   LayerVisibility,
   ModelLoadProgress,
+  ToastItem,
   TrackingError,
   TrackingStatus,
 } from '../types/tracking';
@@ -28,7 +29,9 @@ import {
 import { captureCompositedSnapshot, renderHolisticOverlay } from '../utils/renderer';
 import {
   FpsMeter,
+  countActiveLandmarks,
   countDetectedHands,
+  countExtendedFingers,
   getOptimalDpr,
 } from '../utils/trackingMath';
 
@@ -42,6 +45,8 @@ const EMPTY_RESULT: HolisticFrameResult = {
 const INITIAL_STATUS: TrackingStatus = {
   fps: 0,
   handsCount: 0,
+  fingersCount: 0,
+  landmarksCount: 0,
   faceDetected: false,
   bodyDetected: false,
   delegate: null,
@@ -114,7 +119,35 @@ export function useCameraTracking(layers: LayerVisibility) {
   const [canSwitchCamera, setCanSwitchCamera] = useState<boolean>(true);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [flashKey, setFlashKey] = useState<number>(0);
-  const [captureFeedback, setCaptureFeedback] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const toastIdRef = useRef<number>(0);
+  const readyToastShownRef = useRef<boolean>(false);
+
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (typeof timer === 'number') {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (item: Omit<ToastItem, 'id'>, durationMs = 2800) => {
+      const id = `vt-toast-${++toastIdRef.current}`;
+      setToasts((prev) => {
+        const deduped = prev.filter((t) => t.title !== item.title);
+        return [{ ...item, id }, ...deduped].slice(0, 3);
+      });
+      const timer = window.setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, durationMs);
+      toastTimersRef.current.set(id, timer);
+    },
+    []
+  );
 
   // Immediately preload & warm up MediaPipe singleton on page load (zero idle delay)
   useEffect(() => {
@@ -125,11 +158,22 @@ export function useCameraTracking(layers: LayerVisibility) {
       }
       if (snap.state === 'ready') {
         engineRef.current = getLoadedEngine();
+        if (!readyToastShownRef.current) {
+          readyToastShownRef.current = true;
+          pushToast({
+            title: 'Tracker ready',
+            detail: snap.fromCache
+              ? 'Loaded from offline cache'
+              : 'On-device model compiled',
+            tone: 'ready',
+            withCheckmark: true,
+          });
+        }
       }
     });
     startBackgroundPreload();
     return unsubscribe;
-  }, []);
+  }, [pushToast]);
 
   // Pause inference while tab is hidden
   useEffect(() => {
@@ -388,6 +432,8 @@ export function useCameraTracking(layers: LayerVisibility) {
           setStatus({
             fps,
             handsCount: countDetectedHands(stabilized),
+            fingersCount: countExtendedFingers(stabilized),
+            landmarksCount: countActiveLandmarks(stabilized, layersRef.current),
             faceDetected: stabilized.faceLandmarks.length >= 400,
             bodyDetected: stabilized.poseLandmarks.length >= 25,
             delegate: engine.delegate,
@@ -489,6 +535,10 @@ export function useCameraTracking(layers: LayerVisibility) {
       if (envError) {
         setError(envError);
         setPhase('error');
+        pushToast(
+          { title: envError.title, detail: envError.message, tone: 'error' },
+          3600
+        );
         return;
       }
 
@@ -520,8 +570,13 @@ export function useCameraTracking(layers: LayerVisibility) {
           if (sessionTokenRef.current !== token || !streamRef.current) return;
           stopLoop();
           stopStreamTracks();
-          setError(classifyModelError(err));
+          const modelErr = classifyModelError(err);
+          setError(modelErr);
           setPhase('error');
+          pushToast(
+            { title: modelErr.title, detail: modelErr.message, tone: 'error' },
+            3600
+          );
         });
 
       let stream: MediaStream;
@@ -529,8 +584,13 @@ export function useCameraTracking(layers: LayerVisibility) {
         stream = await cameraPromise;
       } catch (err) {
         if (sessionTokenRef.current !== token) return;
-        setError(classifyCameraError(err));
+        const camErr = classifyCameraError(err);
+        setError(camErr);
         setPhase('error');
+        pushToast(
+          { title: camErr.title, detail: camErr.message, tone: 'error' },
+          3600
+        );
         return;
       }
 
@@ -550,8 +610,13 @@ export function useCameraTracking(layers: LayerVisibility) {
       } catch (err) {
         if (sessionTokenRef.current !== token) return;
         stopStreamTracks();
-        setError(classifyCameraError(err));
+        const camErr = classifyCameraError(err);
+        setError(camErr);
         setPhase('error');
+        pushToast(
+          { title: camErr.title, detail: camErr.message, tone: 'error' },
+          3600
+        );
         return;
       }
 
@@ -569,11 +634,20 @@ export function useCameraTracking(layers: LayerVisibility) {
       });
       // Immediately transition to running so live video shows with ZERO delay
       setPhase('running');
+      pushToast({
+        title: 'Camera ready',
+        detail: warmEngine
+          ? `Live tracking active · ${warmEngine.delegate}`
+          : 'Live feed active · Finishing tracker warmup',
+        tone: 'ready',
+        withCheckmark: Boolean(warmEngine),
+      });
       startTrackingLoop();
     },
     [
       attachStreamToVideo,
       clearCanvas,
+      pushToast,
       refreshCameraInventory,
       requestCameraStream,
       startTrackingLoop,
@@ -615,16 +689,27 @@ export function useCameraTracking(layers: LayerVisibility) {
       setFacing(nextFacing);
       await attachStreamToVideo(stream);
       syncCanvasSize();
+      pushToast({
+        title: nextFacing === 'user' ? 'Front camera active' : 'Back camera active',
+        detail: nextFacing === 'user' ? 'Mirrored preview' : 'Unmirrored view',
+        tone: 'info',
+      });
       startTrackingLoop();
     } catch (err) {
       if (sessionTokenRef.current !== token) return;
-      setError(classifyCameraError(err));
+      const camErr = classifyCameraError(err);
+      setError(camErr);
       setPhase('error');
+      pushToast(
+        { title: camErr.title, detail: camErr.message, tone: 'error' },
+        3600
+      );
     }
   }, [
     attachStreamToVideo,
     clearCanvas,
     phase,
+    pushToast,
     requestCameraStream,
     startTrackingLoop,
     stopLoop,
@@ -661,11 +746,13 @@ export function useCameraTracking(layers: LayerVisibility) {
     document.body.removeChild(a);
     setTimeout(() => URL.revokeObjectURL(url), 1500);
 
-    setCaptureFeedback('Snapshot saved');
-    window.setTimeout(() => {
-      setCaptureFeedback((prev) => (prev === 'Snapshot saved' ? null : prev));
-    }, 2200);
-  }, [phase]);
+    pushToast({
+      title: 'Snapshot saved',
+      detail: 'Composited PNG downloaded',
+      tone: 'success',
+      withCheckmark: true,
+    });
+  }, [phase, pushToast]);
 
   const toggleFullscreen = useCallback(async () => {
     const el = stageRef.current;
@@ -682,10 +769,15 @@ export function useCameraTracking(layers: LayerVisibility) {
   }, []);
 
   useEffect(() => {
+    const timers = toastTimersRef.current;
     return () => {
       sessionTokenRef.current += 1;
       stopLoop();
       stopStreamTracks();
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
     };
   }, [stopLoop, stopStreamTracks]);
 
@@ -708,7 +800,8 @@ export function useCameraTracking(layers: LayerVisibility) {
     isFullscreen,
     fullscreenSupported,
     flashKey,
-    captureFeedback,
+    toasts,
+    dismissToast,
     startCamera,
     stopCamera,
     switchCamera,

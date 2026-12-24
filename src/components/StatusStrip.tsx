@@ -1,6 +1,7 @@
 import { Activity, Hand, Loader2, PersonStanding, ScanFace } from 'lucide-react';
 import type { PreloadSnapshot } from '../services/holisticEngine';
 import type { EnginePhase, TrackingStatus } from '../types/tracking';
+import { CheckmarkDraw, NumberOdometer } from './MicroInteractions';
 
 interface StatusStripProps {
   status: TrackingStatus;
@@ -22,8 +23,8 @@ export function StatusStrip({ status, phase, preload }: StatusStripProps) {
       className="flex flex-wrap items-center justify-center sm:justify-between gap-1.5 sm:gap-2"
       aria-label="Live tracking status"
     >
-      {/* FPS Readout + subtle non-blocking tracker preload state */}
-      <div className="flex items-center gap-1.5 sm:gap-2">
+      {/* FPS & Landmark Count Odometer + non-blocking tracker preload state */}
+      <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-center">
         <div
           data-testid="status-fps"
           className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3.5 py-1 rounded-xl bg-white/[0.04] border border-white/[0.08] text-[11px] sm:text-xs font-medium text-slate-300 whitespace-nowrap"
@@ -34,10 +35,30 @@ export function StatusStrip({ status, phase, preload }: StatusStripProps) {
             }`}
             aria-hidden="true"
           />
-          <span className="font-mono tabular-nums text-white font-semibold">
-            {isRunning && status.fps > 0 ? status.fps : '--'}
-          </span>
+          <NumberOdometer
+            value={status.fps}
+            active={isRunning && status.fps > 0}
+            fallback="--"
+            className="font-mono text-white font-semibold"
+          />
           <span className="text-slate-400">FPS</span>
+
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span
+            data-testid="status-landmarks"
+            className="inline-flex items-center gap-1 text-slate-300"
+          >
+            <NumberOdometer
+              value={status.landmarksCount}
+              active={isRunning}
+              fallback="0"
+              className="font-mono text-cyan-200 font-semibold"
+            />
+            <span className="text-slate-400">pts</span>
+          </span>
+
           {isRunning && status.delegate && (
             <>
               <span className="text-slate-600" aria-hidden="true">
@@ -63,8 +84,9 @@ export function StatusStrip({ status, phase, preload }: StatusStripProps) {
                 </span>
               </>
             ) : (
-              <span className="text-teal-300/90">
-                Tracker ready{preload.fromCache ? ' · cached' : ''}
+              <span className="inline-flex items-center gap-1 text-teal-300/90">
+                <CheckmarkDraw className="w-3.5 h-3.5 text-teal-300" />
+                <span>Tracker ready{preload.fromCache ? ' · cached' : ''}</span>
               </span>
             )}
           </span>
@@ -90,12 +112,28 @@ export function StatusStrip({ status, phase, preload }: StatusStripProps) {
           />
           <span>Hands</span>
           <span
-            className={`font-mono tabular-nums font-semibold ${
+            className={`inline-flex items-baseline font-mono font-semibold ${
               handsActive ? 'text-emerald-200' : 'text-slate-500'
             }`}
           >
-            {isRunning ? status.handsCount : 0}/2
+            <NumberOdometer value={isRunning ? status.handsCount : 0} active />
+            <span>/2</span>
           </span>
+          {handsActive && (
+            <>
+              <span className="text-emerald-300/40" aria-hidden="true">
+                ·
+              </span>
+              <span
+                data-testid="status-fingers"
+                className="inline-flex items-baseline gap-0.5 font-mono text-emerald-200"
+                title="Extended fingers detected"
+              >
+                <NumberOdometer value={status.fingersCount} active />
+                <span className="text-[10px] text-emerald-300/80">f</span>
+              </span>
+            </>
+          )}
         </div>
 
         <div
